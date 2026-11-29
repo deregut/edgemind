@@ -78,7 +78,7 @@ EdgeMind 是一個**單人自用、自架、Serverless** 的 AI Agent 工作台�
 - 相容 Agent Skills 格式（資料夾＋`SKILL.md` YAML 前置資料），存在物件儲存。
 - 漸進揭露：系統提示只放名稱與描述，模型需要時才以 `skill_load` 讀取完整內容與附檔。
 - 上傳 zip、線上編輯（檔案樹）、從 GitHub 網址匯入、匯出 zip，模型也能在權限允許下自行建立 Skill。
-- 內建 Skills：`e2b-sandbox`（E2B 雲端沙盒）、`self-hosted-runner`（自架 Piston／Judge0）。
+- 內建 Skills：`e2b-sandbox`（E2B 雲端沙盒）、`vercel-sandbox`（Vercel Sandbox）、`self-hosted-runner`（自架 Piston／Judge0）。
 
 ### MCP
 

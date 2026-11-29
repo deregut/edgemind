@@ -209,9 +209,118 @@ description: 透過使用者自架的 Piston 或 Judge0 程式執行服務跑多
 - 不要把使用者的機密資料送到未知的執行服務；只用使用者自己設定的網址。
 `;
 
+const VERCEL_SKILL_MD = `---
+name: vercel-sandbox
+description: 在 Vercel Sandbox（隔離的 Linux microVM，預設映像含 Node.js LTS 與 Python 3.14，可上網、可 npm/pip install）執行指令或程式。需要真正的 Linux／Node／Python 環境、或 code_run 的限制不夠用、而使用者有 Vercel 帳號時使用。透過 http_request + 密鑰 VERCEL_TOKEN／VERCEL_TEAM_ID／VERCEL_PROJECT_ID 呼叫 Vercel REST API；EdgeMind 部署在 Netlify、Cloudflare 或 Vercel 都能用。
+---
+
+# Vercel Sandbox
+
+用 \`http_request\` 呼叫 Vercel REST API（\`https://api.vercel.com\`）：建立沙盒 → 執行指令 → 讀寫檔案 → **一定要刪除沙盒**。
+完整端點與回應格式見 \`references/api.md\`（英文，可用 skill_load 指定 path 讀取）。
+
+## 前置條件（請使用者在「設定 → 密鑰」完成，三個的允許網域都填 \`api.vercel.com\`）
+- \`VERCEL_TOKEN\`：Vercel → Account Settings → Tokens 建立，Scope 選沙盒所在的團隊（Hobby 個人帳號也有自己的團隊）。
+- \`VERCEL_TEAM_ID\`：Team Settings → General 的 Team ID（\`team_\` 開頭）。
+- \`VERCEL_PROJECT_ID\`：任一 Vercel 專案的 Project Settings → General 的 Project ID（\`prj_\` 開頭）；沙盒會掛在這個專案下計費與列出，用 EdgeMind 自己的專案或另建空專案都可以。
+- 就算 EdgeMind 部署在 Vercel，平台自動提供的 OIDC 權杖也到不了 Skill；一律用上面三個密鑰。
+- 判斷方式只看系統提示的「密鑰」段落：
+  - 三個都列出且寫「已設定，可以使用」並包含 api.vercel.com → 直接照下面流程呼叫 http_request。你看不到真值是正常的，不要因此說「讀不到密鑰」。
+  - 有列出但「尚未設定允許網域」或不含 api.vercel.com → 請使用者到「設定 → 密鑰」編輯，允許網域填 \`api.vercel.com\`（只填 \`vercel.com\` 不包含子網域）。
+  - 段落寫「目前無法使用 http_request」→ 照段落寫的原因與解法告訴使用者（例如唯讀（Plan）模式、專案停用了 http_request）。
+  - 缺少任何一個 → 請使用者新增缺的那個。不要猜測原因，也不要要求使用者在對話中貼出權杖。
+- 密鑰不是環境變數：不要用 code_run 讀取，也不要嘗試 \`@vercel/sandbox\` SDK 或 Vercel CLI；一律用 http_request 搭配 \`{{secret:...}}\`。
+- 費用：Hobby 方案每月免費額度（5 小時 Active CPU、420 GB-hours 記憶體、5,000 次建立），用完會暫停建立沙盒、**不會扣款**；單次 session 最長 45 分鐘。Pro 方案從每月 20 美元額度扣，超過按用量計費。記憶體按存活時間計費，所以用完立刻刪除。
+
+## 每個請求都要帶
+- 標頭 \`Authorization: Bearer {{secret:VERCEL_TOKEN}}\`
+- 查詢參數 \`teamId={{secret:VERCEL_TEAM_ID}}\`（用 http_request 的 \`query\`）
+
+## 流程
+1. **建立沙盒**：\`POST https://api.vercel.com/v3/sandboxes\`，body：
+   \`{"projectId": "{{secret:VERCEL_PROJECT_ID}}", "name": "edgemind-<隨機 6 碼>", "persistent": false, "timeout": 600000, "resources": {"vcpus": 2}}\`
+   - \`timeout\` 單位是**毫秒**（600000 = 10 分鐘），夠用就好；\`persistent: false\` 讓它停止時不留快照（快照另外計費）。
+   - 不帶 \`image\` 就是預設 universal 映像（Node.js LTS、Python 3.14、git 與常用工具）。
+   - 回應記下 \`sandbox.name\`（刪除用）與 \`session.id\`（之後的 \`<sessionId>\`）；工作目錄是 \`session.cwd\`（通常 \`/vercel/sandbox\`）。
+2. **執行指令**：\`POST https://api.vercel.com/v2/sandboxes/sessions/<sessionId>/cmd\`，http_request 設 \`timeoutSec: 60\`，body：
+   \`{"command": "bash", "args": ["-lc", "python3 -c 'print(1+1)'"], "wait": true, "logs": true, "timeout": 55000}\`
+   - 一律用 \`bash -lc "<整段指令>"\`，管線、重導、\`&&\` 才會生效；\`timeout\` 是指令上限（毫秒）。
+   - 回應是 NDJSON（每行一個 JSON）：第一行 \`{"command":{"id",...,"exitCode":null}}\`，中間 \`{"stream":"stdout"|"stderr","data":"..."}\`，最後一行 \`{"command":{...,"exitCode":0}}\`。exitCode 不是 0 就是失敗，看 stderr。
+   - 要 root（例如安裝系統套件）時 body 加 \`"sudo": true\`。\`pip install\`、\`npm install\` 不需要。
+3. **寫檔到沙盒**：
+   - 文字檔（程式碼、設定）：用步驟 2 的 bash heredoc，例如 args \`["-lc", "cat > main.py <<'EOF'\\nprint('hi')\\nEOF"]\`。
+   - 專案裡的 \`.tar.gz\` 壓縮檔：\`POST https://api.vercel.com/v2/sandboxes/sessions/<sessionId>/fs/write\`，標頭加 \`Content-Type: application/gzip\`（可再加 \`x-cwd: /vercel/sandbox/目錄\`），用 \`bodyFromFile: "檔案.tar.gz"\`，會解壓到工作目錄。這個端點只收 tar.gz。
+   - 其他二進位檔：讓沙盒自己 \`curl -L -o 檔名 <公開網址>\` 下載。
+4. **下載沙盒檔案到專案**：\`POST https://api.vercel.com/v2/sandboxes/sessions/<sessionId>/fs/read\`，body \`{"path": "/vercel/sandbox/out.png"}\`，用 \`saveResponseTo: "outputs/out.png"\`（上限 10 MB）。
+5. **刪除沙盒（必做）**：\`DELETE https://api.vercel.com/v2/sandboxes/<sandbox.name>\`，query 帶 \`teamId\`、\`projectId={{secret:VERCEL_PROJECT_ID}}\`、\`deleteOrphanSnapshots=true\`，成功為 200。
+   即使中途出錯也要刪除；忘記時沙盒會在 timeout 後自動停止，但期間持續計費。
+
+## 超過 60 秒的指令
+http_request 最多等 60 秒。較久的工作（安裝大型套件、建置、測試）改成：
+1. 先延長沙盒存活：\`POST .../sessions/<sessionId>/extend-timeout\` body \`{"duration": 600000}\`（毫秒）。
+2. 背景執行並把輸出寫到檔案：body \`{"command": "bash", "args": ["-lc", "npm ci > /tmp/job.log 2>&1"], "timeout": 1800000}\`（**不帶 wait**），回應的 \`command.id\` 記為 \`<cmdId>\`。
+3. 等待完成：\`GET .../sessions/<sessionId>/cmd/<cmdId>\`，query 加 \`wait=true\`，\`timeoutSec: 60\`；逾時就再呼叫一次，直到回應的 \`command.exitCode\` 不是 null。
+4. 看輸出：用步驟 2 執行 \`tail -n 100 /tmp/job.log\`，或用步驟 4 下載整個 log。
+
+## 注意
+- 長輸出：指令中寫到檔案再下載，或 http_request 加 \`saveResponseTo\` 把整個回應存成專案檔後用 file_read 分段讀。
+- 圖表等二進位結果不要印到 stdout：存成檔案再用步驟 4 下載。
+- 同一個 session 內檔案與已安裝的套件會保留，多個步驟共用一個沙盒，全部做完再刪除。
+- 回應中的 Team ID、Project ID 會被遮罩成 *** 是正常的；權杖的真值你看不到，也不要嘗試輸出它。
+- 401／403：權杖錯誤、過期或 Scope 不是該團隊；404：sessionId 或沙盒名稱錯誤、或沙盒已停止；429：超過頻率限制，稍等再試。
+`;
+
+const VERCEL_API_MD = `# Vercel Sandbox REST API reference (verified against vercel.com/openapi.json and @vercel/sandbox, 2026-11)
+
+All calls go through EdgeMind's \`http_request\` tool to \`https://api.vercel.com\` with
+\`Authorization: Bearer {{secret:VERCEL_TOKEN}}\` and query \`teamId={{secret:VERCEL_TEAM_ID}}\` on every request.
+The three vault secrets (VERCEL_TOKEN, VERCEL_TEAM_ID, VERCEL_PROJECT_ID) are all allowed only for \`api.vercel.com\`.
+Errors: JSON \`{"error": {"code": "...", "message": "..."}}\` with 400/401/403/404/410/422/429.
+
+## Create sandbox — \`POST /v3/sandboxes\` (the endpoint the official SDK uses; \`/v4/sandboxes\` also exists)
+Body: \`projectId\` (project ID or slug; required with an access token), \`name\` (unique per project, URL-safe),
+\`persistent\` (default true = auto-snapshot on stop; send false for throwaway sandboxes), \`timeout\` (ms, default 300000),
+\`resources\` (\`{"vcpus": 1|2|4…}\`, 2 GB RAM per vCPU; Hobby max 4 vCPU), \`image\` (default universal: Node.js LTS + Python 3.14),
+\`env\` (object), \`ports\` (array, up to 15, exposed via \`routes[].url\`), \`region\` (default iad1; e.g. fra1, cdg1, hnd1, sin1),
+\`source\` (\`{"type":"git","url":...,"depth":1}\` | \`{"type":"tarball","url":...}\` | \`{"type":"snapshot","snapshotId":...}\`),
+\`networkPolicy\` (\`{"mode":"allow-all"}\` default, or restricted allow lists), \`tags\` (≤5).
+200 response: \`{"sandbox": {"name", "status", "currentSessionId", "cwd", "timeout", ...}, "session": {"id", "status", "cwd", "timeout", "runtime", ...}, "routes": [{"port","subdomain","url"}]}\`.
+Use \`session.id\` for every \`/v2/sandboxes/sessions/{sessionId}/...\` call.
+
+## Commands
+- \`POST /v2/sandboxes/sessions/{sessionId}/cmd\` body \`{"command": "bash", "args": ["-lc", "..."], "cwd"?, "env"?, "sudo"?, "wait"?, "logs"?, "timeout"? (ms, ≤5 h, SIGKILL after)}\`.
+  - Without \`wait\`: returns at once \`{"command": {"id", "name", "args", "cwd", "sessionId", "startedAt", "exitCode": null}}\`.
+  - With \`"wait": true, "logs": true\`: \`application/x-ndjson\` stream — first \`{"command": {...exitCode: null}}\`, then
+    \`{"stream": "stdout"|"stderr", "data": "<text>"}\` lines, then \`{"command": {...,"exitCode": N, "durationMs"}}\`.
+    A stream failure is \`{"stream": "error", "data": {"code", "message"}}\`. (Do not send the CBOR Accept header.)
+- \`GET /v2/sandboxes/sessions/{sessionId}/cmd/{cmdId}?wait=true\` — blocks until the command finishes, returns \`{"command": {..., "exitCode"}}\`.
+  Without \`wait\`, \`exitCode\` stays null unless some request already waited.
+- \`GET /v2/sandboxes/sessions/{sessionId}/cmd/{cmdId}/logs\` — NDJSON log stream (\`{"stream","data"}\`) until the command ends.
+- \`GET /v2/sandboxes/sessions/{sessionId}/cmd\` — list commands; \`POST .../cmd/{cmdId}/kill\` — kill one.
+
+## Files
+- \`POST /v2/sandboxes/sessions/{sessionId}/fs/read\` body \`{"path": "...", "cwd"?}\` → raw bytes (\`application/octet-stream\`). Use \`saveResponseTo\`.
+- \`POST /v2/sandboxes/sessions/{sessionId}/fs/write\` — body must be a gzipped tarball, \`Content-Type: application/gzip\`;
+  extracted into the session cwd or the directory in header \`x-cwd\`. 200 → \`{}\`.
+- \`POST /v2/sandboxes/sessions/{sessionId}/fs/mkdir\` body \`{"path": "..."}\`.
+
+## Lifecycle
+- \`POST /v2/sandboxes/sessions/{sessionId}/extend-timeout\` body \`{"duration": <ms ≥ 1000>}\`.
+- \`POST /v2/sandboxes/sessions/{sessionId}/stop\` — stop the session (cannot be restarted).
+- \`DELETE /v2/sandboxes/{name}?projectId=...&deleteOrphanSnapshots=true\` — stop and delete the named sandbox. Always call it when done.
+- \`GET /v2/sandboxes?project=<projectId>\` — list sandboxes (find leftovers); \`GET /v2/sandboxes/{name}?projectId=...\` — details.
+
+## Billing and limits (vercel.com/docs/sandbox/pricing, 2026-11)
+Hobby (free monthly allotment): 5 h Active CPU, 420 GB-hours provisioned memory, 5,000 creations, 20 GB data transfer,
+45-minute max session, 10 concurrent sandboxes. Over the allotment, sandbox creation pauses — nothing is charged.
+Pro: usage draws from the $20/month credit, then $0.128 per Active-CPU hour and $0.0212 per GB-hour (iad1), 24 h max session.
+Memory is billed for the whole time the sandbox is alive (1-minute minimum), so delete sandboxes promptly.
+`;
+
 export const BUILTIN_SKILLS: BuiltinSkill[] = [
   { name: "e2b-sandbox", version: 3, files: { [SKILL_MD]: E2B_SKILL_MD, "references/api.md": E2B_API_MD, "references/node-template.md": E2B_NODE_TEMPLATE_MD } },
   { name: "self-hosted-runner", version: 1, files: { [SKILL_MD]: RUNNER_SKILL_MD } },
+  { name: "vercel-sandbox", version: 1, files: { [SKILL_MD]: VERCEL_SKILL_MD, "references/api.md": VERCEL_API_MD } },
 ];
 
 type SeedState = Record<string, { version: number; removed?: boolean }>;

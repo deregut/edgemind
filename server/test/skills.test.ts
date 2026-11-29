@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { eq } from "drizzle-orm";
 import { settings, skills } from "../src/db/schema";
-import { resetBuiltinSkillsMemo } from "../src/skills/builtin";
+import { BUILTIN_SKILLS, resetBuiltinSkillsMemo } from "../src/skills/builtin";
 import { parseSkillMd, parseYamlSubset, setFrontmatterFields } from "../src/skills/frontmatter";
 import { checkSkillMd, skillDirs, slugifySkillName } from "../src/skills/store";
 import { parseGithubUrl } from "../src/skills/github";
@@ -123,7 +123,7 @@ describe("skills API", () => {
     expect((await c.req("DELETE", `/skills/${id}`)).status).toBe(200);
     expect([...s3.objects.keys()].some((k) => k.includes(`skills/${id}/`))).toBe(false);
     const list = await c.get("/skills");
-    expect(list.body.map((s: any) => s.name).filter((n: string) => !["e2b-sandbox", "self-hosted-runner"].includes(n))).toEqual(["other-skill"]);
+    expect(list.body.map((s: any) => s.name).filter((n: string) => !BUILTIN_SKILLS.some((b) => b.name === n))).toEqual(["other-skill"]);
     await c.req("DELETE", `/skills/${list.body[0].id}`);
   });
 

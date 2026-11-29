@@ -72,7 +72,7 @@ EdgeMind 在開發環境中以真實 Postgres + pgvector 與模擬的供應商�
 
 - [ ] 🟡 上傳 zip、線上編輯、匯出 zip。
 - [ ] 🟡 從 GitHub 匯入（公開 repo；有 Token 時私有 repo）。很大的 repo 可能被 GitHub 的 trees API 截斷，請改指向子資料夾；含 `/` 的分支名稱不支援。
-- [ ] 🟡 內建 Skills `e2b-sandbox`、`self-hosted-runner` 在第一次聊天後出現在 Skills 清單。
+- [ ] 🟡 內建 Skills `e2b-sandbox`、`vercel-sandbox`、`self-hosted-runner` 在第一次聊天後出現在 Skills 清單。
 
 ## 8. MCP
 
@@ -95,6 +95,7 @@ EdgeMind 在開發環境中以真實 Postgres + pgvector 與模擬的供應商�
 - [ ] 🔴 **`code_run` Python（瀏覽器）**：第一次執行會從 cdn.jsdelivr.net 載入 Pyodide；`import pandas` 自動安裝；matplotlib 圖表存成 PNG 上傳回專案；逾時會終止並可再次執行；取消按鈕有效。若之後加上 CSP，必須允許 jsDelivr。
 - [ ] 🟡 `http_request` + 密鑰：`{{secret:NAME}}` 代入、非允許網域被拒絕、回應中的密鑰被遮蔽。
 - [ ] 🟡 **`e2b-sandbox` Skill**（需要 E2B 帳號）：建立沙盒、執行 Python、上傳／下載檔案、刪除沙盒。Skill 依 E2B 文件撰寫，未以真實帳號測試，特別是 `https://sandbox.e2b.app` 的標頭路由與 v2 建立端點。
+- [ ] 🟡 **`vercel-sandbox` Skill**（需要 Vercel 帳號，Hobby 免費額度即可）：密鑰 `VERCEL_TOKEN`／`VERCEL_TEAM_ID`／`VERCEL_PROJECT_ID`（允許網域 `api.vercel.com`）；建立沙盒、`bash -lc` 執行指令（NDJSON 回應）、`fs/read` 下載檔案、刪除沙盒。Skill 依 Vercel OpenAPI 與官方 SDK 撰寫，未以真實帳號測試。
 - [ ] 🟡 **`self-hosted-runner` Skill**：Piston／Judge0 必須可從公開網路連線（內網位址會被 SSRF 防護擋下）。
 - [ ] ⚪ 已知行為：`http_request` 不會遮蔽嵌在更大編碼內容中的密鑰（例如回顯的 Basic auth Base64）；整個 base URL 存成密鑰時，自訂權限規則的網域條件無法得知實際網域（密鑰本身的允許網域仍然有效）；被平台中斷的請求在續跑時可能重送（POST 可能重複）。
 - [ ] ⚪ 已知行為：QuickJS 同步執行期間會暫停該請求的心跳（最多 30 秒，低於 75 秒的租約過期時間）。
