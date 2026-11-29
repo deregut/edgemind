@@ -49,7 +49,7 @@ export function SecretsSection() {
         <div className="space-y-1.5">
           <CardTitle>密鑰</CardTitle>
           <CardDescription>
-            給 http_request 工具與 Skills（例如 e2b-sandbox、self-hosted-runner）使用的 API Key 等機密。模型只看得到名稱，
+            給 http_request 工具與 Skills（例如 e2b-sandbox、vercel-sandbox、self-hosted-runner）使用的 API Key 等機密。模型只看得到名稱，
             在請求中寫 <code className="rounded bg-muted px-1">{"{{secret:名稱}}"}</code> 由伺服器端替換；每個密鑰只能送往你允許的網域，回應中出現的密鑰值會自動遮蔽。
             值以 AES-GCM 加密儲存，存入後不會再顯示。
           </CardDescription>

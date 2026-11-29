@@ -211,7 +211,7 @@ Jina Reranker、Cohere Rerank、Voyage Rerank。Rerank 不是全域開關，而�
   - **匯出 zip**、啟用／停用、刪除
 - 限制：每個 Skill 最多 200 個檔案、單檔 5 MB、合計 20 MB。
 - 模型可以用 `skill_write` 建立或修改 Skill（屬於「寫入」風險，依權限模式詢問）。
-- 內建 Skills：`e2b-sandbox`、`self-hosted-runner`（見第 7 節）；可以停用、編輯或刪除，刪除後不會自動重新安裝。
+- 內建 Skills：`e2b-sandbox`、`vercel-sandbox`、`self-hosted-runner`（見第 7 節）；可以停用、編輯或刪除，刪除後不會自動重新安裝。
 
 ---
 
@@ -283,6 +283,7 @@ OAuth 2.1：
 - 對話中找不到密鑰時，`http_request` 的錯誤會說明是「這個部署的資料庫裡沒有任何密鑰」，還是名稱不符（並列出現有名稱與大小寫相近的名稱）。密鑰存在 `DATABASE_URL` 指向的資料庫中：在 Deploy Preview 或分支部署（可能使用不同的資料庫）存的密鑰，正式網址看不到。
 - 內建 Skills 需要的密鑰：
   - `e2b-sandbox`：`E2B_API_KEY`，允許網域 `api.e2b.app`（只有建立／刪除沙盒會用到；之後的執行改用沙盒回傳的存取權杖）
+  - `vercel-sandbox`：`VERCEL_TOKEN`、`VERCEL_TEAM_ID`、`VERCEL_PROJECT_ID`，三個的允許網域都是 `api.vercel.com`（權杖在 Vercel → Account Settings → Tokens 建立，Scope 選沙盒所在的團隊；EdgeMind 部署在哪個平台都能用）
   - `self-hosted-runner`：`PISTON_URL`／`PISTON_KEY` 或 `JUDGE0_URL`／`JUDGE0_KEY`，允許網域為你的伺服器網域（伺服器必須可從公開網路連線，內網位址會被 SSRF 防護擋下）
 
 ---
@@ -334,7 +335,7 @@ OAuth 2.1：
 - **JavaScript**：伺服器端 QuickJS，記憶體 64 MB、預設逾時 10 秒（最長 30 秒），沒有網路、計時器與 Node API。可掛載專案檔（合計 ≤ 10 MB、≤ 200 個檔案），寫入的檔案存回專案並保留舊版本。Cloudflare 免費方案的 10 ms CPU 限制下幾乎無法使用。
 - **Python**：在瀏覽器以 Pyodide 執行（第一次從 jsDelivr 下載約數十 MB，之後快取），常用套件依 `import` 自動安裝，matplotlib 圖表自動存成 PNG。需要開著聊天分頁；背景模式與排程任務中不可用。
 - 輸出各最多 20,000 字元，過長時完整內容存成專案檔 `code_run_outputs/…`。
-- 需要完整 Linux 環境或其他語言時，使用內建 Skills `e2b-sandbox`（E2B 雲端沙盒）或 `self-hosted-runner`（自架 Piston／Judge0），搭配「密鑰」與 `http_request`。
+- 需要完整 Linux 環境或其他語言時，使用內建 Skills `e2b-sandbox`（E2B 雲端沙盒）、`vercel-sandbox`（Vercel Sandbox，預設映像含 Node.js LTS 與 Python 3.14）或 `self-hosted-runner`（自架 Piston／Judge0），搭配「密鑰」與 `http_request`。
 - E2B 預設映像的 Node 較舊：`e2b-sandbox` 會在需要時把新版 Node（預設 LTS 26）裝到沙盒家目錄；常用的話可照 Skill 內 `references/node-template.md` 建一個預裝新版 Node 的自訂模板，並在專案指示寫明模板名稱。
 
 ---
