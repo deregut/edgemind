@@ -386,7 +386,17 @@ OAuth 2.1：
 | 思考強度 | `reasoningEffort` | `minimal`／`low`／`medium`／`high` | OpenAI Chat：`reasoning_effort`；Responses：`reasoning.effort`；Anthropic／Gemini：換算成思考預算 |
 | 思考預算 | `reasoningBudgetTokens` | 1–1,000,000 的整數 | Anthropic：`thinking.budget_tokens`（至少 1024）；Gemini：`thinkingConfig.thinkingBudget`；OpenAI 不使用 |
 
-- **留空＝不送**：每個欄位都可以留空（介面顯示「供應商預設」），留空的欄位完全不會出現在送給供應商的請求裡。很多推理模型（OpenAI o 系列／GPT-5、開啟思考的 Claude 或 Gemini）會忽略或拒絕 `temperature`／`top_p`，用這類模型的專案請把它們留空。Anthropic 開啟思考時本來就不送 `temperature`／`top_p`。Anthropic API 規定一定要有 `max_tokens`，留空時沿用介面卡的預設（8192；開啟思考時至少為預算＋4096）。
+- **留空＝不送**：每個欄位都可以留空（介面顯示「供應商預設」），留空的欄位完全不會出現在送給供應商的請求裡。很多推理模型（OpenAI o 系列／GPT-5、開啟思考的 Claude 或 Gemini）會忽略或拒絕 `temperature`／`top_p`，用這類模型的專案請把它們留空。Anthropic 開啟思考時本來就不送 `temperature`／`top_p`。Anthropic API 規定一定要有 `max_tokens`，留空時介面卡依模型 ID 自動選預設值（不分大小寫，容許日期後綴與 `anthropic/`、Bedrock、Vertex 等前綴）：
+
+  | 模型 | 留空時送出的 `max_tokens` |
+  | --- | --- |
+  | Claude 4.x（Opus 4.5 以後、Sonnet 4 全系列、Haiku 4.5）與 Claude 3.7 Sonnet | 64000 |
+  | Claude Opus 4、Opus 4.1 | 32000 |
+  | Claude 3.5 系列 | 8192 |
+  | Claude 3 Haiku／Opus／Sonnet | 4096 |
+  | 無法辨識的模型 ID（新模型、相容 Anthropic 的第三方端點） | 32000 |
+
+  開啟思考時，若預設值不大於思考預算，會提高為預算＋4096。如果供應商回 400 表示 `max_tokens` 超過模型上限（例如 `max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens …`），且這個值是上述預設、不是你設定的，伺服器會改用錯誤訊息中的上限**重送一次**（思考預算必要時縮成上限－4096，最少 1024）；你或專案明確設定的 `max_tokens` 不會被更動，供應商的錯誤會直接顯示。要超過預設（例如 Opus 4.6 以後支援 128K 輸出），請明確設定單次回覆輸出上限。
 - **思考強度與思考預算只對標記為推理模型的模型生效**（模型的 `reasoning` 能力），其他模型會略過。對推理模型設定思考預算（或強度）就會開啟思考。
 - **優先順序（逐欄）**：這則訊息的選項（聊天輸入框的思考強度，或 `POST /api/chat` 的 `options`：`temperature`、`topP`、`maxTokens`、`reasoning.effort`、`reasoning.budgetTokens`）→ 專案的模型參數 → 都沒有就不送。例如專案設溫度 0.2、思考強度高，這則訊息選「思考：低」時送出溫度 0.2、思考強度低。聊天輸入框在專案對話中預設是「思考：專案設定」（不送任何值，套用專案的設定）；另選的值只覆寫那一則訊息。
 - **API**：`POST /api/projects`、`PATCH /api/projects/:id` 的 `generation` 欄位，例如 `{ "generation": { "temperature": 0.2, "maxTokens": 4096 } }`。`PATCH` 會**整組取代**；`null` 或每個欄位都是空值（`null`／`""`）時清除。超出範圍的值回 400 與說明（依請求語言），不會默默略過；`ProjectDTO.generation` 回傳目前的設定。`POST /api/chat` 的 `options` 維持原本的寬鬆處理（不合法的值略過），新增 `topP`（0–1）。

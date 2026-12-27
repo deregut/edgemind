@@ -2,14 +2,58 @@
  * Anthropic Messages API: extended thinking (signatures + redacted_thinking round-trip), tool_use / tool_result,
  * image + PDF input. Consecutive same-role turns are merged (the API requires alternation).
  */
-import type { ChatRequest, FinishReason, Part, StreamEvent } from "../../../shared/src/index";
+import type { ChatRequest, FinishReason, LlmErrorInfo, Part, StreamEvent } from "../../../shared/src/index";
 import { effortBudget } from "./prepare";
 import type { SseEvent } from "./sse";
 import { type Adapter, type HttpRequestSpec, parseArgs, resultToString, safeJson, trimSlash } from "./types";
 import { tz } from "../i18n";
 
 export const ANTHROPIC_VERSION = "2023-06-01";
-const DEFAULT_MAX_TOKENS = 8192;
+
+/**
+ * `max_tokens` is required by the Messages API. When the request leaves it blank we send the model's own output
+ * ceiling (or a safe value below it), so long replies / tool calls aren't cut off by a small adapter default.
+ *
+ * Max output per model, from Anthropic's models overview (checked 2026-12-26):
+ * https://platform.claude.com/docs/en/about-claude/models/overview
+ * and the legacy-model table on the same docs site (https://docs.anthropic.com/en/docs/about-claude/models/all-models):
+ *   - Opus 4.5 / Sonnet 4.5 / Sonnet 4 / Haiku 4.5: 64K; Sonnet 3.7: 64K (128K only with a beta header)
+ *   - Opus 4.6+ / Sonnet 4.6 / 5.x: 128K — we still send 64K for the 4.x family (or 32K as unknown), which is
+ *     always accepted; set an explicit value to go higher
+ *   - Opus 4 / Opus 4.1: 32K
+ *   - Sonnet 3.5 / Haiku 3.5: 8192
+ *   - Haiku 3 / Opus 3 / Sonnet 3: 4096
+ * Unknown ids (new models, Anthropic-compatible third-party endpoints) get 32000; if the provider still rejects it,
+ * `retryAnthropicMaxTokens` retries once with the maximum named in the error.
+ */
+export const UNKNOWN_MODEL_MAX_TOKENS = 32000;
+
+/** Lower-cases and strips provider prefixes / version separators: "anthropic/claude-3.7-sonnet", "us.anthropic.claude-…-v1:0", "claude-…@20250514". */
+function normalizeModelId(model: string): string {
+  let id = (model ?? "").toLowerCase().trim();
+  id = id.slice(id.lastIndexOf("/") + 1); // "anthropic/…", Bedrock ARNs ".../inference-profile/…"
+  id = id.replace(/(\d)\.(\d)/g, "$1-$2"); // OpenRouter "claude-sonnet-4.5" → "claude-sonnet-4-5"
+  return id;
+}
+
+/** Model-aware default for a blank `max_tokens` (see the table above). */
+export function defaultAnthropicMaxTokens(model: string): number {
+  const id = normalizeModelId(model);
+  const opus4 = /claude-opus-4(?:-(\d+))?(?!\d)/.exec(id);
+  if (opus4) {
+    // "claude-opus-4-20250514" is Opus 4.0 (the trailing number is a date, not a minor version)
+    const minor = opus4[1] && opus4[1].length <= 2 ? Number(opus4[1]) : 0;
+    return minor >= 5 ? 64000 : 32000;
+  }
+  if (/claude-(?:sonnet|haiku)-4(?!\d)/.test(id) || /claude-(?:3-7-sonnet|sonnet-3-7)(?!\d)/.test(id)) return 64000;
+  if (/claude-(?:3-5-|(?:sonnet|haiku)-3-5(?!\d))/.test(id)) return 8192;
+  if (/claude-3-(?:haiku|opus|sonnet)/.test(id)) return 4096;
+  return UNKNOWN_MODEL_MAX_TOKENS;
+}
+
+/** Thinking budget must stay below max_tokens; when it doesn't fit, max_tokens is raised to budget + 4096. */
+const THINKING_HEADROOM = 4096;
+const MIN_THINKING_BUDGET = 1024;
 
 function toolResultContent(p: Extract<Part, { type: "tool_result" }>): unknown {
   // Allow tools to return Anthropic-native content blocks, e.g. images: { content: [{type:"image",...}] }
@@ -70,12 +114,12 @@ export function buildAnthropicBody(req: ChatRequest): Record<string, unknown> {
     push("user", userBlocks);
   }
   const system = [req.system, ...systemExtra].filter(Boolean).join("\n\n");
-  let maxTokens = req.maxTokens ?? DEFAULT_MAX_TOKENS;
+  let maxTokens = req.maxTokens ?? defaultAnthropicMaxTokens(req.model);
   const body: Record<string, unknown> = { model: req.model, messages: msgs, stream: true };
   if (system) body.system = system;
   if (req.reasoning) {
-    const budget = Math.max(1024, effortBudget(req.reasoning.effort, req.reasoning.budgetTokens));
-    if (maxTokens <= budget) maxTokens = budget + 4096;
+    const budget = Math.max(MIN_THINKING_BUDGET, effortBudget(req.reasoning.effort, req.reasoning.budgetTokens));
+    if (maxTokens <= budget) maxTokens = budget + THINKING_HEADROOM;
     body.thinking = { type: "enabled", budget_tokens: budget };
   } else {
     if (req.temperature !== undefined) body.temperature = req.temperature;
@@ -95,6 +139,36 @@ export function buildAnthropicBody(req: ChatRequest): Record<string, unknown> {
     if (choice) body.tool_choice = choice;
   }
   return body;
+}
+
+/**
+ * The output ceiling a provider names when it rejects `max_tokens`, e.g. Anthropic's
+ * "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-opus-4-1-…".
+ */
+export function parseMaxTokensLimit(message: string): number | undefined {
+  const m =
+    /max_tokens\W{0,4}\s*\d+\s*>\s*(\d+)/i.exec(message) ??
+    /max_tokens.{0,80}?(?:<=|less than or equal to|at most|maximum (?:of|is)|cannot exceed|must not exceed)\s*:?\s*(\d+)/i.exec(message);
+  const n = m ? Number(m[1]) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * One retry when the provider rejects our *default* max_tokens as above the model's maximum: resend with that
+ * maximum (shrinking the thinking budget to fit). An explicit user / project maxTokens is never changed — the
+ * provider error is surfaced instead.
+ */
+export function retryAnthropicMaxTokens(err: LlmErrorInfo, req: ChatRequest, spec: HttpRequestSpec): HttpRequestSpec | undefined {
+  if (req.maxTokens !== undefined || err.status !== 400) return undefined;
+  const limit = parseMaxTokensLimit(err.message);
+  const sent = spec.body.max_tokens;
+  if (!limit || typeof sent !== "number" || limit >= sent) return undefined;
+  const body: Record<string, any> = { ...spec.body, max_tokens: limit };
+  const thinking = body.thinking;
+  if (thinking && typeof thinking.budget_tokens === "number" && thinking.budget_tokens >= limit) {
+    body.thinking = { ...thinking, budget_tokens: Math.max(MIN_THINKING_BUDGET, limit - THINKING_HEADROOM) };
+  }
+  return { ...spec, body };
 }
 
 function mapStop(r: string | undefined): FinishReason {
@@ -123,6 +197,8 @@ export const anthropicAdapter: Adapter = {
       body: buildAnthropicBody(req),
     };
   },
+
+  retryOnError: retryAnthropicMaxTokens,
 
   async *parse(events: AsyncIterable<SseEvent>): AsyncGenerator<StreamEvent> {
     const blocks = new Map<number, { type: string; id?: string; name?: string; json: string; signature?: string; data?: string }>();
