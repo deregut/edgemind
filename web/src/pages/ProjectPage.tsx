@@ -22,6 +22,7 @@ import { api } from "@/lib/api";
 import { modelLabel, useWorkspace } from "@/lib/workspace";
 import { getLocale, t, translateText } from "@/i18n";
 import { storedText } from "../i18n/stored";
+import { formToGeneration, generationToForm, type GenerationForm } from "@/lib/generation";
 
 export function ProjectPage() {
   const [search, setSearch] = useSearchParams();
@@ -120,7 +121,10 @@ export function ProjectPage() {
           </Card>
           <AddConversationsDialog open={adding} onOpenChange={setAdding} project={p} />
         </TabsContent>
-        <TabsContent value="settings"><ProjectSettings p={p} onSaved={setP} onDelete={() => setDel(true)} /></TabsContent>
+        <TabsContent value="settings" className="space-y-4">
+          <ProjectSettings p={p} onSaved={setP} onDelete={() => setDel(true)} />
+          <ProjectModelParameters key={p.id} p={p} onSaved={setP} />
+        </TabsContent>
         <TabsContent value="tools"><ProjectTools p={p} onSaved={setP} /></TabsContent>
         <TabsContent value="skills"><ProjectSkills p={p} onSaved={setP} /></TabsContent>
         <TabsContent value="mcp"><ProjectMcp p={p} onSaved={setP} /></TabsContent>
@@ -266,6 +270,80 @@ function ProjectSettings({ p, onSaved, onDelete }: { p: ProjectDTO; onSaved(p: P
         <div className="flex justify-between">
           <Button variant="outline" className="text-destructive" onClick={onDelete}><Trash2 /> {t("project.deleteProject2")}</Button>
           <Button onClick={save} disabled={busy || !name.trim()}>{t("common.save")}</Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** One generation parameter set per project (temperature, top_p, max output tokens per reply, reasoning). Blank = not sent. */
+function ProjectModelParameters({ p, onSaved }: { p: ProjectDTO; onSaved(p: ProjectDTO): void }) {
+  const ws = useWorkspace();
+  const [f, setF] = useState<GenerationForm>(() => generationToForm(p.generation));
+  const [busy, setBusy] = useState(false);
+  const set = (k: keyof GenerationForm) => (e: { target: { value: string } }) => setF((old) => ({ ...old, [k]: e.target.value }));
+
+  async function save() {
+    const r = formToGeneration(f);
+    if (!r.ok) {
+      toast.error(t(r.error));
+      return;
+    }
+    setBusy(true);
+    try {
+      const saved = await api<ProjectDTO>(`/projects/${p.id}`, { method: "PATCH", body: { generation: r.value } });
+      onSaved(saved);
+      setF(generationToForm(saved.generation));
+      await ws.refreshProjects();
+      toast.success(t("common.saved"));
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const def = t("project.generationProviderDefault");
+  return (
+    <Card data-testid="project-model-parameters">
+      <CardHeader><CardTitle>{t("project.modelParameters")}</CardTitle><CardDescription>{t("project.generationDescription")}</CardDescription></CardHeader>
+      <CardContent className="space-y-4">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="gen-temperature">{t("project.generationTemperature")}</Label>
+            <Input id="gen-temperature" type="number" inputMode="decimal" min={0} max={2} step={0.05} placeholder={def} value={f.temperature} onChange={set("temperature")} />
+            <p className="text-xs text-muted-foreground">{t("project.generationTemperatureHint")}</p>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="gen-top-p">{t("project.generationTopP")}</Label>
+            <Input id="gen-top-p" type="number" inputMode="decimal" min={0} max={1} step={0.05} placeholder={def} value={f.topP} onChange={set("topP")} />
+            <p className="text-xs text-muted-foreground">{t("project.generationTopPHint")}</p>
+          </div>
+          <div className="space-y-1.5 sm:col-span-2">
+            <Label htmlFor="gen-max-tokens">{t("project.generationMaxTokens")}</Label>
+            <Input id="gen-max-tokens" type="number" inputMode="numeric" min={1} max={1_000_000} step={1} placeholder={def} value={f.maxTokens} onChange={set("maxTokens")} />
+            <p className="text-xs text-muted-foreground">{t("project.generationMaxTokensHint")}</p>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="gen-effort">{t("project.generationReasoningEffort")}</Label>
+            <NativeSelect id="gen-effort" value={f.reasoningEffort} onChange={set("reasoningEffort")}>
+              <option value="">{def}</option>
+              <option value="minimal">{t("project.generationEffortMinimal")}</option>
+              <option value="low">{t("project.generationEffortLow")}</option>
+              <option value="medium">{t("project.generationEffortMedium")}</option>
+              <option value="high">{t("project.generationEffortHigh")}</option>
+            </NativeSelect>
+            <p className="text-xs text-muted-foreground">{t("project.generationReasoningEffortHint")}</p>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="gen-budget">{t("project.generationBudget")}</Label>
+            <Input id="gen-budget" type="number" inputMode="numeric" min={1} step={1} placeholder={def} value={f.reasoningBudgetTokens} onChange={set("reasoningBudgetTokens")} />
+            <p className="text-xs text-muted-foreground">{t("project.generationBudgetHint")}</p>
+          </div>
+        </div>
+        <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-muted-foreground">{t("project.generationReasoningNote")}</p>
+        <div className="flex justify-end">
+          <Button onClick={save} disabled={busy}>{t("project.saveModelParameters")}</Button>
         </div>
       </CardContent>
     </Card>

@@ -2,6 +2,17 @@
 
 ## 未發布
 
+## 0.4.0（2026-12-26）
+
+- **專案模型參數**：每個專案有**一組**模型生成參數，套用到這個專案所有對話的執行（使用者決定：專案的任務固定，參數跟著專案走，例如程式碼與寫作專案需要不同的溫度；**不提供**每個模型的預設參數）。
+  - **資料**：新欄位 `projects.generation`（jsonb，可為 null，migration `0017_project_generation`），內容皆為選填：`temperature`（0–2）、`topP`（0–1）、`maxTokens`（1–1,000,000 的整數，單次回覆輸出上限）、`reasoningEffort`（`minimal`／`low`／`medium`／`high`）、`reasoningBudgetTokens`（1–1,000,000 的整數，Anthropic／Gemini 的思考預算）。共用型別 `ProjectGeneration`、`ProjectDTO.generation`、`ProjectInput.generation`。
+  - **留空＝不送**：留空的欄位完全不會出現在送給供應商的請求裡（很多推理模型會拒絕 `temperature`／`top_p`）；全部留空時存成 `null`。
+  - **API**：`POST /api/projects`、`PATCH /api/projects/:id` 新增 `generation`（`PATCH` 整組取代，`null` 清除）；超出範圍的值回 400，訊息經 `lmsg()`（zh-TW 與 en），不會默默略過。`POST /api/chat` 的 `options` 新增 `topP`（0–1，沿用原本不合法即略過的處理）。
+  - **優先順序（逐欄）**：這則訊息的選項 → 專案的參數 → 不送。在 Agent 迴圈每個模型步驟解析（`server/src/lib/generation.ts` 的 `resolveRunOptions`），專案參數在每個執行分段開始時讀取；互動、背景、排程與 Agent API／A2A 在專案對話中的執行都套用。不在專案中的對話完全不變。
+  - **不套用**：對話命名、壓縮摘要、記憶萃取等輔助呼叫維持原本的固定設定；子代理（`subagent`）維持原本不帶生成參數的行為，不繼承專案參數；`agent_delegate` 的主控臺 Agent 依各自設定。
+  - **介面**：專案頁 → 設定新增「模型參數」卡片（溫度、top_p、單次回覆輸出上限、思考強度、思考預算），每個欄位都有「供應商預設」的空白狀態與簡短提示（例如程式碼 0–0.3、寫作 0.7–1.0），並註明推理模型可能忽略或拒絕 temperature／top_p。「單次回覆輸出上限」的說明明確區分它（每次呼叫送給供應商的 `max_tokens`）與「全部權限」模式的 Token 上限（輸入＋輸出，整個執行累計，達到時停止執行）；兩者互不影響，執行層級的上限檢查不變，先達到者作用。聊天輸入框的思考強度在專案對話中預設為「思考：專案設定」（專案有設定時顯示其值，不送任何值），另選的強度只覆寫那一則訊息。文字經 `t()`（zh-TW 與 en 同步）。
+  - **測試**：新增 `server/test/project-generation.test.ts`（驗證與錯誤訊息、訊息 > 專案 > 不送的逐欄優先順序、mock 供應商收到的請求中留空欄位不存在、多步執行每一步都帶參數、非專案對話不變、對話命名不受影響、各協定的欄位對應、專案的單次回覆輸出上限不改變「全部權限」Token 上限的停止時機）、`web/src/lib/generation.test.ts`、`e2e/project-generation.spec.ts`（在介面設定溫度、重新整理後仍在且實際送出；輸入框預設顯示「思考：專案設定」）。mock LLM 新增 `GET /params` 以檢查送出的參數。
+
 ## 0.3.0（2026-12-25）
 
 - **任務規劃與防護（planning + guards）**：讓 Agent 照計畫做事，並在權限提示之前擋下常見的錯誤。全部設定在 設定 → Agent 與權限 →「規劃與防護」（`PUT /api/settings/agent { taskPlanning, planApproval, guards }`，`settings` 的 `task_planning`／`plan_approval`／`guards`），詳見 docs/configuration.md。

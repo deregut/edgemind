@@ -17,6 +17,8 @@ const port = Number(process.env.MOCK_LLM_PORT ?? 8790);
 const CODE = "import os\nos.makedirs('ai-blog-astro/docs', exist_ok=True)\nprint('ok')";
 const toolResults = new Map();
 const systems = new Map();
+/** Generation parameters of each streamed request, by first user prompt (0.4.0 project model parameters). */
+const params = new Map();
 let calls = 0;
 const textOf = (m) => (typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.map((p) => p.text ?? "").join("") : "");
 
@@ -33,6 +35,10 @@ http.createServer(async (req, res) => {
   if (req.method === "GET" && url.pathname === "/tool-result") {
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify({ result: toolResults.get(url.searchParams.get("prompt") ?? "") ?? null, calls }));
+  }
+  if (req.method === "GET" && url.pathname === "/params") {
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ params: params.get(url.searchParams.get("prompt") ?? "") ?? [] }));
   }
   if (req.method === "GET" && url.pathname === "/systems") {
     res.writeHead(200, { "content-type": "application/json" });
@@ -71,6 +77,11 @@ http.createServer(async (req, res) => {
     const firstUser = textOf(msgs.find((m) => m.role === "user")).trim();
     const sys = msgs.find((m) => m.role === "system");
     if (firstUser) systems.set(firstUser, [...(systems.get(firstUser) ?? []), sys ? textOf(sys) : ""]);
+    if (firstUser) {
+      const p = {};
+      for (const k of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "reasoning_effort"]) if (k in body) p[k] = body[k];
+      params.set(firstUser, [...(params.get(firstUser) ?? []), p]);
+    }
     const skillTest = /技能測試:([a-z0-9-]+)/.exec(firstUser);
     const syncTest = firstUser.includes("同步測試") ? /tool=(\S+)/.exec(firstUser) : null;
     const toolCall = (name, args) => {

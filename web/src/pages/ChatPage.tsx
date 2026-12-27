@@ -81,6 +81,12 @@ interface ActiveRunDTO {
 }
 
 type Effort = "" | "low" | "medium" | "high";
+const EFFORT_LABEL = {
+  minimal: "project.generationEffortMinimal",
+  low: "project.generationEffortLow",
+  medium: "project.generationEffortMedium",
+  high: "project.generationEffortHigh",
+} as const;
 
 /** Step-log polling interval (background mode shows the step's live text at this pace). */
 const POLL_MS = 1000;
@@ -808,7 +814,8 @@ export function ChatPage() {
         </NativeSelect>
         {model?.capabilities?.reasoning && (
           <NativeSelect className="h-8 w-auto text-xs" value={effort} onChange={(e) => setEffort(e.target.value as Effort)} aria-label={t("chat.reasoningEffort")}>
-            <option value="">{t("chat.reasoningDefault")}</option>
+            {/* In a project conversation the default sends nothing, so the project's reasoning setting applies. */}
+            <option value="">{project ? (project.generation?.reasoningEffort ? t("chat.reasoningProjectSettingValue", { v: t(EFFORT_LABEL[project.generation.reasoningEffort]) }) : t("chat.reasoningProjectSetting")) : t("chat.reasoningDefault")}</option>
             <option value="low">{t("chat.reasoningLow")}</option>
             <option value="medium">{t("chat.reasoningMedium")}</option>
             <option value="high">{t("chat.reasoningHigh")}</option>

@@ -1,5 +1,6 @@
 // Conversations, projects, models picker, agent settings, files — DTOs shared by server routes and web.
 import type { PermissionMode, RiskLevel } from "./agent";
+import type { ReasoningEffort } from "./llm";
 
 export interface ConversationDTO {
   id: string;
@@ -39,6 +40,8 @@ export interface ProjectDTO {
   enabledMcpServers: string[] | null;
   /** Task planning override; null = the global setting (AgentSettingsDTO.taskPlanning). */
   taskPlanning: TaskPlanning | null;
+  /** Model generation parameters for every run of this project's conversations; null = provider defaults. */
+  generation: ProjectGeneration | null;
   archived: boolean;
   createdAt: string;
   updatedAt: string;
@@ -55,8 +58,35 @@ export interface ProjectInput {
   enabledSkills?: string[] | null;
   enabledMcpServers?: string[] | null;
   taskPlanning?: TaskPlanning | null;
+  /** Replaces the whole set; null (or an object with every field blank) clears it. */
+  generation?: ProjectGeneration | null;
   archived?: boolean;
 }
+
+/**
+ * A project's model generation parameters (one set per project). Every field is optional: a missing field is not
+ * sent to the provider at all, so reasoning models that reject temperature / top_p keep working.
+ * Per-message chat options override these field by field.
+ */
+export interface ProjectGeneration {
+  /** 0–2 */
+  temperature?: number;
+  /** 0–1 */
+  topP?: number;
+  /** Max output tokens, 1–1,000,000. */
+  maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
+  /** Thinking budget in tokens (Anthropic / Gemini thinking). */
+  reasoningBudgetTokens?: number;
+}
+
+export const GENERATION_LIMITS = {
+  temperature: { min: 0, max: 2 },
+  topP: { min: 0, max: 1 },
+  maxTokens: { min: 1, max: 1_000_000 },
+  reasoningBudgetTokens: { min: 1, max: 1_000_000 },
+} as const;
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
 
 /** One selectable chat model (enabled LLM provider + enabled model row). */
 export interface ModelOptionDTO {
