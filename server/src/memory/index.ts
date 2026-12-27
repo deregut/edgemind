@@ -24,7 +24,7 @@ import { collect, resolveModel, streamChat, type ResolvedModel } from "../llm";
 import { loadBranch, type MessageRow } from "../agent/context";
 import { elideMessage, elidedIndex, elisionCut, isElidablePart, messageTokens } from "./elide";
 import { embedFields, searchMemories, type MemorySearchCtx } from "../tools/memory";
-import { LocalizedError, deploymentLocale, lmsg, pt, type Locale } from "../i18n";
+import { AGENT_RULES_LOCALE, LocalizedError, deploymentLocale, errorText, lmsg, pt, type Locale } from "../i18n";
 
 type Fetch = typeof fetch;
 
@@ -75,15 +75,44 @@ export function normalizeMaxContextTokens(v: unknown): number | null {
   return Math.round(Math.min(MAX_CONTEXT_TOKENS_MAX, Math.max(MAX_CONTEXT_TOKENS_MIN, n)));
 }
 
+/** Output reserve under the effective window (OpenCode: max(15% of the window, 16,000); windows under 32K keep 15%). */
+export function outputReserve(window: number): number {
+  return window < 32_000 ? Math.floor(window * 0.15) : Math.max(Math.floor(window * 0.15), 16_000);
+}
+
+/** Recent user messages of a summarized part kept verbatim (Codex keeps ~20,000 tokens of them). */
+export const KEEP_USER_MESSAGES_TOKENS = 20_000;
+
+export interface CompactionBudget {
+  /** Effective window: the model's context length (else a learned window, else the default) capped by maxContextTokens. */
+  window: number;
+  /** Compaction starts when the active context reaches this: min(threshold × window, window − outputReserve). */
+  budget: number;
+  /** Tokens of recent messages kept verbatim (keepRecentRatio × window). */
+  keep: number;
+  /** Tokens of the summarized part's user messages kept verbatim. */
+  userKeep: number;
+  /** Whether the window comes from the model's configured context length (or a learned one), not the default. */
+  contextLengthKnown: boolean;
+}
+
 /**
- * Working-context budget for a model: `window` = its context length (or the default) capped by maxContextTokens;
- * compaction starts above `budget` (threshold × window) and keeps about `keep` (keepRecentRatio × window) verbatim.
+ * Working-context budget for a model. `learnedWindow`: the maximum a provider reported when it rejected a too-long
+ * prompt (used only when the model has no configured context length).
  */
-export function compactionBudget(model: { contextLength?: number | null }, s: MemorySettingsDTO): { window: number; budget: number; keep: number } {
-  const modelWindow = model.contextLength || s.compaction.defaultContextTokens;
+export function compactionBudget(model: { contextLength?: number | null }, s: MemorySettingsDTO, learnedWindow?: number | null): CompactionBudget {
+  const known = model.contextLength || learnedWindow || null;
+  const modelWindow = known || s.compaction.defaultContextTokens;
   const cap = s.compaction.maxContextTokens;
   const window = cap ? Math.min(modelWindow, cap) : modelWindow;
-  return { window, budget: Math.floor(window * s.compaction.threshold), keep: Math.floor(window * s.compaction.keepRecentRatio) };
+  const budget = Math.max(1, Math.min(Math.floor(window * s.compaction.threshold), window - outputReserve(window)));
+  return {
+    window,
+    budget,
+    keep: Math.floor(window * s.compaction.keepRecentRatio),
+    userKeep: Math.min(KEEP_USER_MESSAGES_TOKENS, Math.floor(window * 0.1)),
+    contextLengthKnown: !!known,
+  };
 }
 
 // ---------------- auto recall ----------------
@@ -184,30 +213,37 @@ export function compactionCut(
   return cut;
 }
 
-export async function summarize(model: ResolvedModel, previousSummary: string | null, rows: MessageRow[], signal?: AbortSignal, locale?: Locale): Promise<string> {
+export async function summarize(
+  model: ResolvedModel, previousSummary: string | null, rows: MessageRow[], signal?: AbortSignal, locale?: Locale,
+  usage?: { database: Database; runId?: string | null; conversationId?: string | null },
+): Promise<string> {
   const transcript = renderForSummary(rows, 60_000, locale);
   const b = await collect(
     streamChat(
       model.cfg,
       {
         model: model.model,
-        system:
-          pt(locale, "prompt.memory.index.youCompressTheEarlierPart"),
+        // model-facing instructions: English in every locale (the summary itself follows the user's language)
+        system: pt(AGENT_RULES_LOCALE, "prompt.memory.index.youCompressTheEarlierPart"),
         messages: [
           {
             role: "user",
             parts: [{ type: "text", text: pt(locale, "prompt.memory.index.conversationToMergeIntoThe", { previousSummary: previousSummary ? pt(locale, "prompt.memory.index.previousSummary", { previousSummary }) : "", transcript }) }],
           },
         ],
-        maxTokens: 2000,
+        // room for a structured summary even when the helper is a reasoning model
+        maxTokens: 8000,
       },
       { signal, locale },
     ),
   );
+  if (b.usage && usage?.conversationId) {
+    await recordLlmUsage(usage.database, { providerId: model.providerId, model: model.model, modelRowId: model.modelRowId, runId: usage.runId ?? null, conversationId: usage.conversationId, usage: b.usage }).catch(() => {});
+  }
   if (b.error) throw new LocalizedError(lmsg("prompt.memory.index.summarizationFailed", { message: b.error.message }));
   const text = b.message().parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim();
   if (!text) throw new LocalizedError(lmsg("prompt.memory.index.theSummarizationModelReturnedNothing"));
-  return text.slice(0, 12_000);
+  return text.slice(0, 16_000);
 }
 
 /** Index (exclusive) of the branch prefix covered by the stored summary (0 when none / not on this branch). */
@@ -223,32 +259,66 @@ export interface CompactResult {
   summarizedMessages?: number;
   /** Messages whose tool outputs were newly elided (stage 1). */
   elidedMessages?: number;
+  /**
+   * Why the context is not (fully) under the target: nothing_to_cut (no old tool output to clear and no boundary to
+   * summarize at), still_over_budget (cleared what it could, nothing left to summarize), summary_failed (`error`).
+   */
+  reason?: "nothing_to_cut" | "still_over_budget" | "summary_failed" | "disabled";
+  error?: string;
+}
+
+export interface CompactOptions {
+  /** Manual 壓縮現在: always summarize (keeps keepRecentRatio × window verbatim), even when compaction is off. */
+  force?: boolean;
+  /** Estimated tokens of the rest of the prompt (system + tool schemas), used when `promptTokens` is absent. */
+  systemTokens?: number;
+  /** Estimated tokens of the whole prompt as it would be sent now (system + tools + messages). */
+  promptTokens?: number;
+  /**
+   * The active context as the trigger measured it (provider-reported usage + estimate of what was added since). With
+   * `promptTokens` it calibrates the estimates (a provider count above the estimate makes every message count more).
+   */
+  activeTokens?: number;
+  /** Aim for this many (calibrated) tokens instead of the budget, e.g. 70% of a prompt the provider rejected. */
+  targetTokens?: number;
+  /** Window learned from a provider rejection (model without a configured context length). */
+  learnedWindow?: number | null;
+  signal?: AbortSignal;
+  helper?: ResolvedModel | null;
+  locale?: Locale;
+  /** Record the summarizer's token usage on this run / conversation. */
+  runId?: string | null;
 }
 
 /**
- * Compact the conversation's active branch if needed (or always when `force`, which summarizes).
- * Stage 1 elides old tool outputs; stage 2 summarizes when that is not enough (see the header comment).
- * `systemTokens` = rest of the prompt (system + tools).
+ * Compact the conversation's active branch (or always when `force`, which summarizes), like Claude Code: stage 1 clears
+ * old tool outputs; stage 2 summarizes the older part when that is not enough (see the header comment). Never throws for
+ * a failed summary (reason summary_failed, with whatever stage 1 already did); only an abort propagates.
  */
-export async function maybeCompact(
-  database: Database, conversationId: string, leafId: string, model: ResolvedModel, opts: { force?: boolean; systemTokens?: number; signal?: AbortSignal; helper?: ResolvedModel | null; locale?: Locale } = {},
-): Promise<CompactResult> {
+export async function maybeCompact(database: Database, conversationId: string, leafId: string, model: ResolvedModel, opts: CompactOptions = {}): Promise<CompactResult> {
   const s = await getMemorySettings(database);
-  if (!s.compaction.enabled && !opts.force) return { compacted: false };
+  if (!s.compaction.enabled && !opts.force) return { compacted: false, reason: "disabled" };
   const [conv] = await database.db.select().from(conversations).where(eq(conversations.id, conversationId)).limit(1);
-  if (!conv) return { compacted: false };
+  if (!conv) return { compacted: false, reason: "nothing_to_cut" };
   const branch = await loadBranch(database, conversationId, leafId);
   const covered = coveredIndex(branch, conv.summaryUpTo);
   let elided = elidedIndex(branch, conv.elidedUpTo);
-  const { budget: ratioBudget, keep: ratioKeep } = compactionBudget(model, s);
-  const budget = opts.force ? 0 : ratioBudget;
-  const systemTokens = opts.systemTokens ?? 0;
-  // keepTokens counts messages only; keep at most half of what the budget leaves after the fixed prompt (system + tool
-  // schemas), so a compaction always leaves room to grow instead of compacting again on the very next step.
-  const keep = opts.force ? ratioKeep : Math.min(ratioKeep, Math.max(0, Math.floor((budget - systemTokens) / 2)));
+  const { budget: ratioBudget, keep: ratioKeep } = compactionBudget(model, s, opts.learnedWindow);
+  const liveOf = (until: number) => branch.slice(covered).reduce((n, m, k) => n + messageTokens(covered + k < until ? elideMessage(m) : m), 0);
+  // Calibration: estimates × scale ≈ provider tokens. Work in estimate units from here on.
+  const scale = opts.activeTokens && opts.promptTokens ? Math.min(4, Math.max(0.5, opts.activeTokens / opts.promptTokens)) : 1;
+  const target = opts.force ? 0 : Math.floor((opts.targetTokens ?? ratioBudget) / scale);
+  // Fixed part of the prompt: whatever the caller measured beyond the branch messages (system, tools, memories…).
+  const systemTokens = opts.promptTokens !== undefined ? Math.max(0, opts.promptTokens - liveOf(elided)) : (opts.systemTokens ?? 0);
+  // keepTokens counts messages only; keep at most half of what the target leaves after the fixed prompt, so a
+  // compaction always leaves room to grow instead of compacting again on the very next step.
+  const keep = opts.force ? ratioKeep : Math.min(Math.floor(ratioKeep / scale), Math.max(0, Math.floor((target - systemTokens) / 2)));
+  // What a compaction aims for: a quarter of the message room under the target stays free, so the next steps do not hit
+  // the threshold again at once (clearing just below it made every following step compact again — thrashing).
+  const goal = opts.force ? 0 : systemTokens + Math.floor(Math.max(0, target - systemTokens) * 0.75);
   let elidedMessages = 0;
 
-  // stage 1: elide tool outputs older than the kept window
+  // stage 1: clear tool outputs older than the kept window (Claude Code clears older tool outputs first)
   if (!opts.force) {
     const e = elisionCut(branch, covered, elided, keep);
     if (e !== null) {
@@ -256,16 +326,23 @@ export async function maybeCompact(
       elidedMessages = branch.slice(from, e).filter((m) => m.parts.some(isElidablePart)).length;
       elided = e;
       await database.db.update(conversations).set({ elidedUpTo: branch[e - 1].id }).where(eq(conversations.id, conversationId));
-      const live = branch.slice(covered).reduce((n, m, k) => n + messageTokens(covered + k < elided ? elideMessage(m) : m), 0) + systemTokens;
-      if (live <= budget) return { compacted: true, elidedMessages };
+      if (liveOf(elided) + systemTokens <= goal) return { compacted: true, elidedMessages };
     }
   }
 
   // stage 2: summarize the older part (turn or step boundary)
-  const cut = compactionCut(branch, covered, budget, keep, systemTokens, { elidedUntil: elided });
-  if (cut === null || cut <= covered) return elidedMessages ? { compacted: true, elidedMessages } : { compacted: false };
+  const cut = compactionCut(branch, covered, goal, keep, systemTokens, { elidedUntil: elided });
+  if (cut === null || cut <= covered) {
+    return elidedMessages ? { compacted: true, elidedMessages, reason: "still_over_budget" } : { compacted: false, reason: "nothing_to_cut" };
+  }
   const prev = covered > 0 ? conv.summary : null;
-  const summary = await summarize(opts.helper ?? model, prev, branch.slice(covered, cut), opts.signal, opts.locale);
+  let summary: string;
+  try {
+    summary = await summarize(opts.helper ?? model, prev, branch.slice(covered, cut), opts.signal, opts.locale, { database, runId: opts.runId ?? null, conversationId });
+  } catch (e) {
+    if (opts.signal?.aborted) throw e;
+    return { compacted: elidedMessages > 0, ...(elidedMessages ? { elidedMessages } : {}), reason: "summary_failed", error: opts.locale ? errorText(opts.locale, e) : (e as Error).message };
+  }
   await database.db.update(conversations).set({ summary, summaryUpTo: branch[cut - 1].id, summaryUpdatedAt: new Date() }).where(eq(conversations.id, conversationId));
   return { compacted: true, summarizedMessages: cut - covered, ...(elidedMessages ? { elidedMessages } : {}) };
 }

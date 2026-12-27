@@ -4,7 +4,7 @@ import { Download, FolderOpen, Loader2, Play, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
 import {
   PERMISSION_MODES, PERMISSION_MODE_LABELS,
-  type AgentEvent, type ApprovalDecision, type Part, type PendingApprovalDTO, type PermissionMode, type StoredMessageDTO,
+  type AgentEvent, type ApprovalDecision, type CompactionNoticeDTO, type CompactionSource, type ContextUsageDTO, type Part, type PendingApprovalDTO, type PermissionMode, type StoredMessageDTO,
 } from "@edgemind/shared";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -13,6 +13,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Composer } from "@/components/chat/Composer";
 import { AssistantTurn, UserMessage, type LiveState } from "@/components/chat/Messages";
 import { TodoPanel } from "@/components/chat/Todos";
+import { ContextMeter, type ContextInfo } from "@/components/chat/Compaction";
 import { latestTodos, parseTodos, type TodoItem } from "@/lib/todos";
 import { onClientToolDone, runClientTool, type ClientToolOutcome } from "@/lib/clientTools";
 import { api, ApiError } from "@/lib/api";
@@ -39,6 +40,9 @@ interface MessagesResponse {
   todos?: unknown;
   /** The conversation's latest run when none is unfinished (how its last turn ended). */
   latestRun?: { id: string; status: string; finishReason: string | null; capLimit: number | null; capStepTokens?: number | null; continuable: boolean; error?: string | null } | null;
+  /** Compaction notices (anchored after the message they compacted at) and the latest active context (0.4.3). */
+  compactions?: CompactionNoticeDTO[];
+  contextUsage?: ContextUsageDTO | null;
 }
 
 /** Finish reasons of a run that stopped at a step / token / cost cap: it can be continued (繼續執行). */
@@ -121,6 +125,11 @@ export function ChatPage() {
   const [effort, setEffort] = useState<Effort>("");
   const [draftModel, setDraftModel] = useState<string | null>(null);
   const [draftMode, setDraftMode] = useState<PermissionMode | null>(null);
+  /** Compaction notices of this conversation (timeline), a compaction in progress, and the context usage indicator. */
+  const [notices, setNotices] = useState<CompactionNoticeDTO[]>([]);
+  const [compacting, setCompacting] = useState<CompactionSource | null>(null);
+  const [liveUsage, setLiveUsage] = useState<ContextUsageDTO | null>(null);
+  const [ctxInfo, setCtxInfo] = useState<ContextInfo | null>(null);
 
   const ownNav = useRef<string | null>(null);
   /**
@@ -165,6 +174,23 @@ export function ChatPage() {
   const model = ws.models.find((m) => m.id === effectiveModelId);
   const convMode = meta ? meta.permissionMode : draftMode;
 
+  const addNotice = useCallback((n: CompactionNoticeDTO) => {
+    setCompacting(null);
+    setNotices((list) => (list.some((x) => x.id === n.id) ? list : [...list, n]));
+  }, []);
+
+  /** Context diagnostics for the indicator (settings for the chosen model, each recent call's usage). */
+  const refreshContext = useCallback(async (id: string | null, modelId?: string | null) => {
+    if (!id) return;
+    try {
+      const r = await api<ContextInfo & { compactions?: CompactionNoticeDTO[] }>(`/conversations/${id}/context${modelId ? `?modelId=${modelId}` : ""}`);
+      if (shownConv.current !== id) return;
+      setCtxInfo({ settings: r.settings, usage: r.usage, calls: r.calls });
+    } catch {
+      /* diagnostics only */
+    }
+  }, []);
+
   const addMessage = useCallback((m: StoredMessageDTO) => {
     setTree((t) => ({ ...t, [m.id]: m }));
     setLeafId(m.id);
@@ -186,6 +212,10 @@ export function ChatPage() {
       setTree(Object.fromEntries(r.messages.map((m) => [m.id, m])));
       setLeafId(r.conversation.activeLeafId);
       setServerTodos(parseTodos(r.todos));
+      setNotices(Array.isArray(r.compactions) ? r.compactions : []);
+      setLiveUsage(r.contextUsage ?? null);
+      setCompacting(null);
+      refreshContext(id);
       setPausedRun(null);
       setCapStop(null);
       stopPolling();
@@ -245,6 +275,10 @@ export function ChatPage() {
     setTree({});
     setLeafId(null);
     setServerTodos(null);
+    setNotices([]);
+    setCompacting(null);
+    setLiveUsage(null);
+    setCtxInfo(null);
     setLive(null);
     setBusy(false);
     setPausedRun(null);
@@ -278,6 +312,8 @@ export function ChatPage() {
 
   const finishRun = useCallback(async (id: string | null, status: string, wasNew: boolean, end?: { runId: string | null; reason?: string; limit?: number | null; stepTokens?: number | null }) => {
     setBusy(false);
+    setCompacting(null);
+    refreshContext(id);
     if (status !== "waiting_approval") setLive((l) => (l && l.error ? { ...l, runId: null } : null));
     // Stopped at a step / token / cost cap: say which limit and offer 繼續執行 (it used to just stop silently).
     if (status === "completed" && end?.runId && isCapReason(end.reason)) setCapStop({ runId: end.runId, reason: end.reason, limit: end.limit, stepTokens: end.stepTokens });
@@ -289,7 +325,7 @@ export function ChatPage() {
         .then((c) => setMeta((m) => (m && m.id === id ? { ...m, title: c.title } : m)))
         .catch(() => {});
     }
-  }, [ws]);
+  }, [ws, refreshContext]);
 
   type StreamFlags = { cont: boolean; status: string; approvals: number; reason?: string; limit?: number; stepTokens?: number };
   function handleEvent(e: AgentEvent, ctx: { pendingUser?: StoredMessageDTO; wasNew: boolean; flags: StreamFlags }) {
@@ -372,6 +408,16 @@ export function ChatPage() {
         break;
       case "error":
         setLive((l) => l && { ...l, error: e.error.message });
+        break;
+      case "compaction-start":
+        setCompacting(e.source);
+        break;
+      case "compaction":
+        addNotice(e.notice);
+        break;
+      case "context-usage":
+        setLiveUsage(e.usage);
+        setCtxInfo((c) => (c ? { ...c, usage: e.usage, calls: [...c.calls, e.usage].slice(-100) } : c));
         break;
     }
   }
@@ -503,6 +549,13 @@ export function ChatPage() {
           } else if (s.kind === "tool_result") {
             setLive((l) => l && { ...l, results: { ...l.results, [s.payload.callId]: { result: s.payload.result, isError: s.payload.isError } } });
           } else if (s.kind === "approval") needApprovals = true;
+          else if (s.kind === "compaction_start") setCompacting(s.payload?.source ?? "auto");
+          else if ((s.kind === "compacted" || s.kind === "compaction_failed") && s.payload?.id) addNotice(s.payload as CompactionNoticeDTO);
+          else if (s.kind === "usage" && typeof s.payload?.tokens === "number") {
+            const u = s.payload as ContextUsageDTO;
+            setLiveUsage(u);
+            setCtxInfo((c) => (c ? { ...c, usage: u, calls: [...c.calls, u].slice(-100) } : c));
+          }
           else if (s.kind === "error") setLive((l) => l && { ...l, error: translateText(s.payload?.error?.message ?? s.payload?.message) ?? t("chat.runFailed") });
         }
         seq = r.nextAfter;
@@ -758,26 +811,20 @@ export function ChatPage() {
     }
   }
 
+  /** 壓縮現在: summarize the earlier part now (only when no run is active); the result shows as a timeline notice. */
   async function compactNow() {
-
-    if (!convId) return;
-
+    if (!convId || busy || live?.runId) return;
+    setCompacting("manual");
     try {
-
-      const r = await api<{ compacted: boolean; summarizedMessages?: number }>(`/conversations/${convId}/compact`, { method: "POST" });
-
-      if (r.compacted) toast.success(t("chat.summarizedEarlierMessagesOnlyThe", { summarizedMessages: r.summarizedMessages }));
-
-      else toast.message(t("chat.theConversationIsStillShort"));
-
+      const r = await api<{ compacted: boolean; notice?: CompactionNoticeDTO }>(`/conversations/${convId}/compact`, { method: "POST" });
+      if (r.notice) addNotice(r.notice);
+      else setCompacting(null);
+      refreshContext(convId);
     } catch (e) {
-
+      setCompacting(null);
       toast.error((e as Error).message);
-
     }
-
   }
-
 
   async function exportAs(format: "md" | "json") {
     if (!convId) return;
@@ -795,6 +842,13 @@ export function ChatPage() {
     for (const m of ws.models) (g.get(m.providerName) ?? g.set(m.providerName, []).get(m.providerName)!).push(m);
     return [...g];
   }, [ws.models]);
+
+  /** The compaction notices anchored in a turn (its user message or one of its replies). */
+  const noticesOf = (turn: (typeof turns)[number]): CompactionNoticeDTO[] => {
+    if (!notices.length) return [];
+    const ids = new Set([turn.user?.id, ...turn.replies.map((m) => m.id)].filter(Boolean) as string[]);
+    return notices.filter((n) => n.anchorId && ids.has(n.anchorId));
+  };
 
   const showFullWarning = (convMode ?? project?.permissionMode) === "full";
   const caps = ws.agentSettings?.fullModeCaps;
@@ -843,7 +897,7 @@ export function ChatPage() {
             <DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => exportAs("md")}>{t("chat.exportMarkdown")}</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => exportAs("json")}>{t("chat.exportJson")}</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => compactNow()}>{t("chat.compactEarlierConversationSummary")}</DropdownMenuItem>
+              <DropdownMenuItem disabled={busy || !!live?.runId} title={busy || live?.runId ? t("compaction.compactNowBusy") : undefined} onSelect={() => compactNow()} data-testid="compact-now">{t("compaction.compactNow")}</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         )}
@@ -882,10 +936,11 @@ export function ChatPage() {
             </div>
           )}
           {turns.map((t, i) => (
-            <div key={t.user?.id ?? `t${i}`} className="space-y-3">
+            <div key={t.user?.id ?? `t${i}`} className="space-y-3" data-turn={i}>
               {t.user && <UserMessage tree={treeMap} msg={t.user} busy={busy} onEdit={(txt) => edit(t.user!, txt)} onSwitch={switchBranch} />}
               <AssistantTurn
                 tree={treeMap} turn={t} live={live} isLast={i === turns.length - 1} busy={busy} tools={ws.tools}
+                notices={noticesOf(t)} compacting={i === turns.length - 1 ? compacting : null}
                 runActive={busy || !!live?.runId} runPaused={!!pausedRun}
                 onRegenerate={() => t.user && regenerate(t.user)} onSwitch={switchBranch}
                 onDecide={(a, d) => decide(a, d)} onAnswer={(a, ans) => decide(a, "allow_once", ans)} onPlan={(a, changes) => reviewPlan(a, changes)}
@@ -914,6 +969,7 @@ export function ChatPage() {
 
       <div className="mx-auto w-full max-w-3xl px-4 pb-4">
         <TodoPanel items={todos} />
+        {convId && <ContextMeter info={ctxInfo} live={liveUsage} onOpen={() => refreshContext(convId, effectiveModelId)} />}
         <Composer
           key={convId ?? "new"}
           autoFocus

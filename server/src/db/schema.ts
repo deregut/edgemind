@@ -12,7 +12,7 @@
  *  - A kb_collection is bound to one embedding provider/model/dim; changing it triggers a re-index.
  */
 import { sql } from "drizzle-orm";
-import type { Part, ProjectGeneration } from "../../../shared/src/index";
+import type { CompactionNoticeDTO, ContextUsageDTO, Part, ProjectGeneration } from "../../../shared/src/index";
 import {
   pgTable, text, integer, boolean, timestamp, jsonb, uuid, bigint, index, uniqueIndex, customType, real,
 } from "drizzle-orm/pg-core";
@@ -148,6 +148,10 @@ export const conversations = pgTable("conversations", {
    * message is on the active branch.
    */
   elidedUpTo: uuid("elided_up_to"),
+  /** 0.4.3: the latest compaction attempts (automatic, overflow, 壓縮現在), newest last, capped; shown in the chat. */
+  compactionLog: jsonb("compaction_log").$type<CompactionNoticeDTO[]>(),
+  /** 0.4.3: active context after the latest model call (context usage indicator). */
+  contextUsage: jsonb("context_usage").$type<ContextUsageDTO>(),
   /** The leaf message of the active branch. */
   activeLeafId: uuid("active_leaf_id"),
   /** The model's own task list (todo tool). */

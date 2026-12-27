@@ -149,7 +149,7 @@ describe("agent loop: basics", () => {
     const { chat } = makeClient();
     script = [text("你好！")];
     const r = await chat({ content: "嗨", modelId: modelRowId });
-    expect(r.events.map((e) => e.type)).toEqual(["run", "text-delta", "usage", "message", "done"]);
+    expect(r.events.map((e) => e.type)).toEqual(["run", "text-delta", "usage", "context-usage", "message", "done"]);
     expect(last(r.events)).toEqual({ type: "done", status: "completed", reason: "stop" });
     const runId = runIdOf(r.events);
     const [run] = await t.database.db.select().from(runs).where(eq(runs.id, runId));

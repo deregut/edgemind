@@ -173,11 +173,17 @@ describe("in-turn compaction: cut logic, elision, ceiling", () => {
   it("absolute ceiling: maxContextTokens caps the working window; blank = ratio only; validated", () => {
     const s = structuredClone(DEFAULT_MEMORY_SETTINGS);
     expect(s.compaction.maxContextTokens).toBe(200_000);
-    expect(compactionBudget({ contextLength: 1_000_000 }, s)).toEqual({ window: 200_000, budget: 140_000, keep: 50_000 });
+    // budget = min(threshold × window, window − max(15%, 16,000)) — 0.9 × 200,000 = 180,000 but 200,000 − 30,000 = 170,000
+    expect(compactionBudget({ contextLength: 1_000_000 }, s)).toEqual({ window: 200_000, budget: 170_000, keep: 50_000, userKeep: 20_000, contextLengthKnown: true });
     expect(compactionBudget({ contextLength: 32_000 }, s).window).toBe(32_000);
-    expect(compactionBudget({ contextLength: null }, s).window).toBe(128_000);
+    expect(compactionBudget({ contextLength: null }, s)).toMatchObject({ window: 128_000, contextLengthKnown: false });
+    // a window learned from a provider rejection replaces the default for a model without a context length
+    expect(compactionBudget({ contextLength: null }, s, 64_000)).toMatchObject({ window: 64_000, budget: 48_000, contextLengthKnown: true });
+    // small windows keep 15% for output (OpenCode); a lower threshold wins
+    expect(compactionBudget({ contextLength: 20_000 }, s).budget).toBe(17_000);
+    expect(compactionBudget({ contextLength: 20_000 }, { ...s, compaction: { ...s.compaction, threshold: 0.5 } }).budget).toBe(10_000);
     s.compaction.maxContextTokens = null;
-    expect(compactionBudget({ contextLength: 1_000_000 }, s)).toEqual({ window: 1_000_000, budget: 700_000, keep: 250_000 });
+    expect(compactionBudget({ contextLength: 1_000_000 }, s)).toEqual({ window: 1_000_000, budget: 850_000, keep: 250_000, userKeep: 20_000, contextLengthKnown: true });
     const n = (v: unknown) => normalizeMemorySettings({ compaction: { maxContextTokens: v } }).compaction!.maxContextTokens;
     expect(n(undefined)).toBe(200_000);
     expect(n(null)).toBeNull();
@@ -228,7 +234,7 @@ describe("memory management API + settings", () => {
 
     // settings
     const s0 = (await c.get("/settings/memory")).body;
-    expect(s0).toMatchObject({ autoRecall: true, recallK: 5, compaction: { enabled: true, threshold: 0.7 } });
+    expect(s0).toMatchObject({ autoRecall: true, recallK: 5, compaction: { enabled: true, threshold: 0.9 } });
     const s1 = await c.req("PUT", "/settings/memory", { ...s0, recallK: 99, minScore: 0.5, compaction: { ...s0.compaction, threshold: 2 } });
     expect(s1.body).toMatchObject({ recallK: 20, minScore: 0.5, compaction: { threshold: 0.95 } });
     await c.req("PUT", "/settings/memory", { ...s0 });
@@ -318,7 +324,7 @@ describe("conversation compaction", () => {
     const prov = (await c.get("/providers")).body.find((p: any) => p.type === "llm");
     const long = (tag: string) => `${tag}：${"這是一段很長的內容。".repeat(50)}`; // ~500 tokens
     const s0 = (await c.get("/settings/memory")).body;
-    await c.req("PUT", "/settings/memory", { ...s0, compaction: { ...s0.compaction, keepRecentRatio: 0.05 } });
+    await c.req("PUT", "/settings/memory", { ...s0, compaction: { ...s0.compaction, keepRecentRatio: 0.05, threshold: 0.7 } });
 
     h.script = [textReply(long("回答一"))];
     const r1 = await h.chat({ content: long("問題一") });
@@ -336,7 +342,7 @@ describe("conversation compaction", () => {
     h.script = [textReply("- 使用者問了問題一與問題二\n- 助理分別回答"), textReply("第三個回答")];
     const r3 = await h.chat({ conversationId: conv, content: "問題三：總結一下" });
     expect(h.llmBodies).toHaveLength(2);
-    expect(h.llmBodies[0].messages[0].content).toContain("壓縮");
+    expect(h.llmBodies[0].messages[0].content).toContain("You compress");
     const finalReq = h.llmBodies[1];
     expect(finalReq.messages[0].content).toContain("# 先前對話摘要");
     expect(finalReq.messages[0].content).toContain("使用者問了問題一與問題二");

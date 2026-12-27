@@ -8,7 +8,9 @@ import type { ToolRegistry } from "../src/agent/tools";
 import { createTestDatabase, GUARDS_OFF, testEnv, TestClient } from "./helpers";
 import { sseResponse } from "./llm-helpers";
 
-export type Reply = { sse: string };
+/** A scripted model reply: an SSE stream, or (httpStatus) a provider error response with `httpBody`. */
+export type Reply = { sse: string; httpStatus?: number; httpBody?: string };
+export const errorReply = (status: number, body: unknown): Reply => ({ sse: "", httpStatus: status, httpBody: JSON.stringify(body) });
 const chunk = (delta: unknown, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
 const usage = (i = 10, o = 3) => `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: i, completion_tokens: o } })}\n\n`;
 export const textReply = (t: string, tokens?: [number, number]): Reply => ({ sse: chunk({ role: "assistant", content: t }) + chunk({}, "stop") + usage(...(tokens ?? [10, 3])) + "data: [DONE]\n\n" });
@@ -42,6 +44,7 @@ export class Harness {
       const next = this.script.shift();
       if (!next) return new Response('{"error":{"message":"script exhausted"}}', { status: 400 });
       const r = typeof next === "function" ? next(body) : next;
+      if (r.httpStatus) return new Response(r.httpBody ?? "", { status: r.httpStatus, headers: { "content-type": "application/json" } });
       return sseResponse(r.sse, 4096);
     }
     for (const r of this.routes) {

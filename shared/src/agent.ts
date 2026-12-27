@@ -51,6 +51,64 @@ export interface StoredMessageDTO {
   createdAt: string;
 }
 
+// ---------------- Compaction visibility (0.4.3) ----------------
+
+/** Why a compaction ran: automatic (before a model step), after the provider rejected a too-long prompt, or 壓縮現在. */
+export type CompactionSource = "auto" | "overflow" | "manual";
+
+/**
+ * One compaction attempt as shown in the chat timeline (anchored after `anchorId`, the branch leaf it compacted).
+ * `ok: false` = it failed or could not get the context under the budget; `reason` says why, `error` carries the message.
+ */
+export interface CompactionNoticeDTO {
+  id: string;
+  at: string;
+  source: CompactionSource;
+  ok: boolean;
+  anchorId: string | null;
+  runId: string | null;
+  /** Messages whose old tool outputs were newly cleared (stage 1). */
+  elidedMessages?: number;
+  /** Messages folded into the summary (stage 2). */
+  summarizedMessages?: number;
+  /** Active context before / after, in tokens (provider-reported when available, else estimated). */
+  beforeTokens?: number;
+  afterTokens?: number;
+  /** Compaction threshold and effective window (tokens) at the time. */
+  budget?: number;
+  window?: number;
+  /** nothing_to_cut | still_over_budget | summary_failed | overflow_retry_failed | thrashing | disabled | error */
+  reason?: string;
+  error?: string;
+}
+
+/** Active context after one model call, with the settings that decide when compaction starts. */
+export interface ContextUsageDTO {
+  at: string;
+  runId: string | null;
+  /** Model step number within the run. */
+  step?: number;
+  /** input (incl. cached / cache-write) + output tokens of the last call: the active context (Codex-style). */
+  tokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  /** true when the provider reported no usage and `tokens` is an estimate. */
+  estimated?: boolean;
+  /** Effective window = min(model context length or default, maxContextTokens). */
+  window: number;
+  /** Compaction starts when the active context reaches this. */
+  budget: number;
+  /** The model's configured context length (null = unknown, `window` uses the default). */
+  contextLength: number | null;
+  /** Window learned from a provider rejection (unknown context length). */
+  learnedWindow?: number | null;
+  defaultContextTokens: number;
+  maxContextTokens: number | null;
+  threshold: number;
+  compactionEnabled: boolean;
+}
+
 /** Events on the /api/chat SSE stream (and mirrored, at step granularity, by run_steps polling). */
 export type AgentEvent =
   | { type: "run"; runId: string; conversationId: string; userMessageId: string | null; status: RunStatus }
@@ -72,4 +130,9 @@ export type AgentEvent =
       /** The limit that ended a run stopped by a step / token / cost cap (resumable with `continue`). */ limit?: number;
       /** Token cap stops: the last step's tokens when that step alone used at least the whole allowance. */ stepTokens?: number;
     }
-  | { type: "error"; error: LlmErrorInfo };
+  | { type: "error"; error: LlmErrorInfo }
+  /** Compaction started (summarizing can take a while); its result follows as `compaction`. */
+  | { type: "compaction-start"; source: CompactionSource }
+  | { type: "compaction"; notice: CompactionNoticeDTO }
+  /** Active context after a model call (context usage indicator). */
+  | { type: "context-usage"; usage: ContextUsageDTO };

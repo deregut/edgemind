@@ -60,7 +60,8 @@ function longTask(steps: number) {
     if (!body.tools?.length) return textReply(`- summary ${++st.summaries}: the user asked for ${steps} probes; earlier probes are done`);
     const n = st.agent.length;
     st.agent.push(body);
-    return n >= steps ? textReply(`all ${steps} probes done`, [msgTokens(body), 20]) : stepReply(n, msgTokens(body));
+    // like a real provider, usage counts the whole prompt (system + tool schemas + messages)
+    return n >= steps ? textReply(`all ${steps} probes done`, [fixed + msgTokens(body), 20]) : stepReply(n, fixed + msgTokens(body));
   };
   return { st, script: Array.from({ length: steps * 3 + 20 }, () => fn) };
 }
@@ -80,6 +81,9 @@ beforeAll(async () => {
   window = Math.ceil((fixed + MESSAGE_BUDGET) / 0.7);
   const prov = (await c.get("/providers")).body.find((p: any) => p.type === "llm");
   await c.req("PUT", `/providers/${prov.id}/models`, { models: [{ modelId: "mock-1", capabilities: { tools: true, vision: true }, contextLength: window }] });
+  // this suite sizes the window around a 0.7 threshold (the default is 0.9 since 0.4.3)
+  const s0 = (await c.get("/settings/memory")).body;
+  await c.req("PUT", "/settings/memory", { ...s0, compaction: { ...s0.compaction, threshold: 0.7 } });
 });
 afterAll(() => h.teardown());
 beforeEach(async () => {

@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Copy, FileText, Pencil, RefreshCw } from "lucide-react";
-import { RUN_NOTICE_FILE_SYNC, RUN_NOTICE_RUN_CHECK, RUN_NOTICE_RUN_SUMMARY, type Part, type RunCheckDetail, type PendingApprovalDTO, type StoredMessageDTO, type ToolInfoDTO, type ApprovalDecision } from "@edgemind/shared";
+import { RUN_NOTICE_FILE_SYNC, RUN_NOTICE_RUN_CHECK, RUN_NOTICE_RUN_SUMMARY, type CompactionNoticeDTO, type CompactionSource, type Part, type RunCheckDetail, type PendingApprovalDTO, type StoredMessageDTO, type ToolInfoDTO, type ApprovalDecision } from "@edgemind/shared";
 import { Button } from "@/components/ui/button";
 import { ApprovalCard, Markdown, Reasoning, ToolCard, type ToolState, type WaitingKind } from "./Parts";
 import { PlanReviewCard, TodoToolCard } from "./Todos";
+import { CompactingLine, CompactionNotice } from "./Compaction";
 import type { Tree, Turn } from "@/lib/tree";
 import { isRunNotice, siblingsOf } from "@/lib/tree";
 import { t } from "@/i18n";
@@ -156,6 +157,10 @@ export function AssistantTurn(props: {
   onStartClient(a: PendingApprovalDTO, force: boolean): void;
   /** Plan review: approve (no text) or describe changes. */
   onPlan(a: PendingApprovalDTO, changes?: string): Promise<void>;
+  /** Compaction notices anchored in this turn (0.4.3), shown after the message they compacted at. */
+  notices?: CompactionNoticeDTO[];
+  /** A compaction is running (last turn only). */
+  compacting?: CompactionSource | null;
 }) {
   const { turn, live } = props;
   const riskOf = (name: string) => props.tools.find((t) => t.name === name)?.risk ?? "unknown";
@@ -178,13 +183,22 @@ export function AssistantTurn(props: {
     return "interrupted";
   };
 
-  if (!turn.replies.length && !showLive) return null;
+  const notices = props.notices ?? [];
+  const replyIds = new Set(turn.replies.map((m) => m.id));
+  // anchored at the user message (compaction before the turn's first step) or not found here: shown first
+  const leading = notices.filter((n) => !n.anchorId || !replyIds.has(n.anchorId));
+  const after = (id: string) => notices.filter((n) => n.anchorId === id).map((n) => <CompactionNotice key={n.id} n={n} />);
+
+  if (!turn.replies.length && !showLive && !notices.length && !props.compacting) return null;
   return (
     <div className="group text-sm">
+      {leading.map((n) => <CompactionNotice key={n.id} n={n} />)}
       {turn.replies.map((m) =>
         isRunNotice(m) ? (
-          <RunNotice key={m.id} m={m} />
-        ) : m.role !== "assistant" ? null : (
+          <Fragment key={m.id}><RunNotice m={m} />{after(m.id)}</Fragment>
+        ) : m.role !== "assistant" ? (
+          <Fragment key={m.id}>{after(m.id)}</Fragment>
+        ) : (
           <div key={m.id}>
             {m.parts.map((p, i) => {
               if (p.type === "reasoning") return <Reasoning key={i} text={p.text} redacted={!!p.redacted && !p.text} />;
@@ -197,9 +211,11 @@ export function AssistantTurn(props: {
               if (p.type === "image") return <img key={i} src={p.data ? `data:${p.mime};base64,${p.data}` : p.url} alt="" className="my-2 max-h-96 rounded-lg" />;
               return null;
             })}
+            {after(m.id)}
           </div>
         ),
       )}
+      {props.compacting && <CompactingLine source={props.compacting} />}
       {showLive && (
         <div>
           {live.attempt ? (
