@@ -2,6 +2,13 @@
 
 ## 未發布
 
+## 0.4.1（2026-12-26）
+
+- **Anthropic `max_tokens` 預設值改為依模型而定**：原本留空時固定送 8192，長回覆或大型工具呼叫容易被截斷。現在留空時依模型 ID 選預設值（不分大小寫，容許日期後綴與 `anthropic/`、Bedrock、Vertex 等前綴）：Claude 4.x（Opus 4.5 以後、Sonnet 4 全系列、Haiku 4.5）與 Claude 3.7 Sonnet 為 64000；Opus 4／4.1 為 32000；Claude 3.5 系列為 8192；Claude 3 Haiku／Opus／Sonnet 為 4096；無法辨識的模型 ID（新模型、相容 Anthropic 的第三方端點）為 32000。數值依 Anthropic 官方模型文件。開啟思考時「預設值不大於預算就提高為預算＋4096」的規則不變。
+- **超過模型上限時自動重送一次**：供應商回 400 且訊息表示 `max_tokens` 超過模型上限（例如 `max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens …`）時，若這個值是上述預設，伺服器解析錯誤中的上限並**只重送一次**；思考預算若不小於新上限，縮為上限－4096（最少 1024）。使用者或專案明確設定的 `maxTokens` 不會被更動，直接顯示供應商的錯誤。實作為介面卡的選用掛勾 `Adapter.retryOnError`（`server/src/llm/client.ts`）。
+- 其他供應商（OpenAI 相容、Gemini）行為不變：留空時仍不送輸出上限。
+- 文件：`docs/configuration.md`、`README.md`、`README.zh-TW.md` 說明新的預設規則。
+
 ## 0.4.0（2026-12-26）
 
 - **專案模型參數**：每個專案有**一組**模型生成參數，套用到這個專案所有對話的執行（使用者決定：專案的任務固定，參數跟著專案走，例如程式碼與寫作專案需要不同的溫度；**不提供**每個模型的預設參數）。

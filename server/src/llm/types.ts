@@ -1,4 +1,4 @@
-import type { ChatRequest, LlmProtocol, ModelCapabilities, StreamEvent } from "../../../shared/src/index";
+import type { ChatRequest, LlmErrorInfo, LlmProtocol, ModelCapabilities, StreamEvent } from "../../../shared/src/index";
 import type { Fetch, RetryOptions } from "./http";
 import type { SseEvent } from "./sse";
 import { tz } from "../i18n";
@@ -32,6 +32,11 @@ export interface Adapter {
   build(req: ChatRequest, cfg: LlmConfig): HttpRequestSpec;
   /** Translate the provider SSE stream to unified events. Must yield a terminal `finish` (or `error`). */
   parse(events: AsyncIterable<SseEvent>): AsyncGenerator<StreamEvent>;
+  /**
+   * Optional: given the HTTP error the first attempt failed with (after transport retries), return a corrected
+   * request to send once more, or undefined to surface the error. `req` is the capability-normalized request.
+   */
+  retryOnError?(err: LlmErrorInfo, req: ChatRequest, spec: HttpRequestSpec): HttpRequestSpec | undefined;
 }
 
 export function trimSlash(u: string) {

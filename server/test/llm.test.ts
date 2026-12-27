@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatRequest, StreamEvent } from "../../shared/src/index";
+import { defaultAnthropicMaxTokens, parseMaxTokensLimit } from "../src/llm/anthropic";
 import { buildHttpRequest, collect, parseExtraHeaders, parseSse, sanitizeSchema, streamChat, type LlmConfig } from "../src/llm";
 import { chunkedStream, fixture, noSleep, queueFetch, sseResponse } from "./llm-helpers";
 
@@ -161,7 +162,8 @@ describe("Anthropic Messages", () => {
     expect(m.calls[0].url).toBe("https://api.anthropic.com/v1/messages");
     expect(m.calls[0].headers["x-api-key"]).toBe("sk-secret-key-123456");
     expect(m.calls[0].headers["anthropic-version"]).toBe("2023-06-01");
-    expect(m.calls[0].body).toMatchObject({ system: "你是助理", max_tokens: 8192, temperature: 0.3 });
+    // "m" is not a known Claude id → the model-aware default for unknown models
+    expect(m.calls[0].body).toMatchObject({ system: "你是助理", max_tokens: 32000, temperature: 0.3 });
     expect(m.calls[0].body.tools[0]).toEqual({ name: "get_time", description: "現在時間", input_schema: tools[0].parameters });
   });
 
@@ -170,7 +172,7 @@ describe("Anthropic Messages", () => {
     const c = cfg("anthropic", m.fetch);
     const b = await collect(streamChat(c, { ...baseReq, reasoning: { effort: "medium" }, temperature: 1, parallelToolCalls: false }));
     expect(m.calls[0].body.thinking).toEqual({ type: "enabled", budget_tokens: 8192 });
-    expect(m.calls[0].body.max_tokens).toBe(8192 + 4096);
+    expect(m.calls[0].body.max_tokens).toBe(32000); // budget already fits under the default
     expect(m.calls[0].body.temperature).toBeUndefined();
     expect(m.calls[0].body.tool_choice).toEqual({ type: "auto", disable_parallel_tool_use: true });
     expect(b.finish).toBe("tool_calls");
@@ -348,5 +350,117 @@ describe("HTTP behaviour", () => {
     expect(parseExtraHeaders("HTTP-Referer: https://a.b\nX-Title: EdgeMind\nbad line")).toEqual({ "http-referer": "https://a.b", "x-title": "EdgeMind" });
     expect(parseExtraHeaders('{"X-A":"1","bad key":"2"}')).toEqual({ "x-a": "1" });
     expect(parseExtraHeaders("")).toEqual({});
+  });
+});
+
+describe("Anthropic max_tokens default (model-aware) and max-exceeded retry", () => {
+  const plain: ChatRequest = { model: "m", messages: [{ role: "user", parts: [{ type: "text", text: "hi" }] }] };
+  const ok = () => sseResponse(fixture("anthropic-text.sse"), 64);
+  const tooBig = (sent: number, max: number, model = "claude-opus-4-1-20250805") =>
+    new Response(
+      JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: `max_tokens: ${sent} > ${max}, which is the maximum allowed number of output tokens for ${model}` } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+  const sentMax = (model: string, extra: Partial<ChatRequest> = {}) => buildHttpRequest(cfg("anthropic", fetch), { ...plain, model, ...extra }).body.max_tokens;
+
+  it("picks the default per model family, tolerant of case, date suffixes and provider prefixes", () => {
+    const table: [string, number][] = [
+      ["claude-opus-4-5-20251101", 64000],
+      ["claude-opus-4-6", 64000],
+      ["claude-sonnet-4-5", 64000],
+      ["claude-sonnet-4-20250514", 64000],
+      ["claude-haiku-4-5-20251001", 64000],
+      ["claude-3-7-sonnet-latest", 64000],
+      ["anthropic/claude-3.7-sonnet", 64000],
+      ["us.anthropic.claude-sonnet-4-5-20250929-v1:0", 64000],
+      ["claude-sonnet-4@20250514", 64000],
+      ["CLAUDE-SONNET-4-5", 64000],
+      ["claude-opus-4-20250514", 32000],
+      ["claude-opus-4-1-20250805", 32000],
+      ["claude-opus-4-0", 32000],
+      ["anthropic/claude-opus-4.1", 32000],
+      ["claude-3-5-sonnet-20241022", 8192],
+      ["anthropic.claude-3-5-haiku-20241022-v1:0", 8192],
+      ["claude-3-haiku-20240307", 4096],
+      ["claude-3-opus-latest", 4096],
+      ["claude-3-sonnet-20240229", 4096],
+    ];
+    for (const [model, n] of table) {
+      expect(defaultAnthropicMaxTokens(model), model).toBe(n);
+      expect(sentMax(model), model).toBe(n);
+    }
+  });
+
+  it("unknown model ids (new models, Anthropic-compatible endpoints) get 32000", () => {
+    for (const model of ["m", "claude-opus-5-6", "glm-4.6", "kimi-k2", "deepseek-chat", ""]) expect(sentMax(model), model).toBe(32000);
+  });
+
+  it("an explicit maxTokens is sent as is", () => {
+    expect(sentMax("claude-sonnet-4-5", { maxTokens: 1234 })).toBe(1234);
+    expect(sentMax("claude-3-haiku-20240307", { maxTokens: 100_000 })).toBe(100_000);
+  });
+
+  it("thinking still raises max_tokens above the budget when the default doesn't fit", () => {
+    const body = (model: string, reasoning: ChatRequest["reasoning"], maxTokens?: number) =>
+      buildHttpRequest(cfg("anthropic", fetch), { ...plain, model, reasoning, ...(maxTokens ? { maxTokens } : {}) }).body;
+    expect(body("claude-3-5-sonnet-20241022", { effort: "medium" })).toMatchObject({ max_tokens: 8192 + 4096, thinking: { budget_tokens: 8192 } });
+    expect(body("claude-sonnet-4-5", { effort: "high" })).toMatchObject({ max_tokens: 64000, thinking: { budget_tokens: 24576 } });
+    expect(body("claude-sonnet-4-5", { effort: "high", budgetTokens: 70000 })).toMatchObject({ max_tokens: 74096, thinking: { budget_tokens: 70000 } });
+    expect(body("claude-sonnet-4-5", { effort: "low" }, 1000)).toMatchObject({ max_tokens: 2048 + 4096, thinking: { budget_tokens: 2048 } });
+  });
+
+  it("parses the provider's stated maximum", () => {
+    expect(parseMaxTokensLimit("HTTP 400: max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-opus-4-1")).toBe(32000);
+    expect(parseMaxTokensLimit("max_tokens must be less than or equal to 8192")).toBe(8192);
+    expect(parseMaxTokensLimit("prompt is too long")).toBeUndefined();
+  });
+
+  it("retries once with the stated maximum when our default was too big", async () => {
+    // an id we think is 4.x but the endpoint caps lower
+    const m = queueFetch([tooBig(64000, 32000), ok()]);
+    const b = await collect(streamChat(cfg("anthropic", m.fetch), { ...plain, model: "claude-opus-4-5" }));
+    expect(b.error).toBeUndefined();
+    expect(b.text).toBe("Hi! 👋");
+    expect(m.calls.map((c) => c.body.max_tokens)).toEqual([64000, 32000]);
+  });
+
+  it("the retry shrinks the thinking budget to stay below the new maximum", async () => {
+    const m = queueFetch([tooBig(74096, 32000), ok()]);
+    const b = await collect(streamChat(cfg("anthropic", m.fetch), { ...plain, model: "claude-sonnet-4-5", reasoning: { effort: "high", budgetTokens: 70000 } }));
+    expect(b.error).toBeUndefined();
+    expect(m.calls[1].body).toMatchObject({ max_tokens: 32000, thinking: { type: "enabled", budget_tokens: 32000 - 4096 } });
+    // budget already below the new max → unchanged
+    const m2 = queueFetch([tooBig(32000, 16000), ok()]);
+    await collect(streamChat(cfg("anthropic", m2.fetch), { ...plain, model: "new-model", reasoning: { effort: "medium" } }));
+    expect(m2.calls[1].body).toMatchObject({ max_tokens: 16000, thinking: { budget_tokens: 8192 } });
+    // tiny maximum → budget floors at 1024
+    const m3 = queueFetch([tooBig(32000, 3000), ok()]);
+    await collect(streamChat(cfg("anthropic", m3.fetch), { ...plain, model: "new-model", reasoning: { effort: "medium" } }));
+    expect(m3.calls[1].body).toMatchObject({ max_tokens: 3000, thinking: { budget_tokens: 1024 } });
+  });
+
+  it("retries only once: a second rejection is surfaced", async () => {
+    const m = queueFetch([tooBig(32000, 8192), tooBig(8192, 4096)]);
+    const b = await collect(streamChat(cfg("anthropic", m.fetch), plain));
+    expect(m.calls).toHaveLength(2);
+    expect(b.error).toMatchObject({ status: 400 });
+    expect(b.error!.message).toContain("8192 > 4096");
+  });
+
+  it("does not retry an explicit maxTokens; the provider error is surfaced", async () => {
+    const m = queueFetch([tooBig(100000, 64000), ok()]);
+    const b = await collect(streamChat(cfg("anthropic", m.fetch), { ...plain, model: "claude-sonnet-4-5", maxTokens: 100000 }));
+    expect(m.calls).toHaveLength(1);
+    expect(b.finish).toBe("error");
+    expect(b.error).toMatchObject({ status: 400, retryable: false });
+    expect(b.error!.message).toContain("100000 > 64000");
+  });
+
+  it("does not retry other 400s", async () => {
+    const bad = new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "messages: field required" } }), { status: 400, headers: { "content-type": "application/json" } });
+    const m = queueFetch([bad, ok()]);
+    const b = await collect(streamChat(cfg("anthropic", m.fetch), plain));
+    expect(m.calls).toHaveLength(1);
+    expect(b.error!.message).toContain("field required");
   });
 });

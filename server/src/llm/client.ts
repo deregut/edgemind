@@ -59,9 +59,19 @@ async function* streamChatRaw(cfg: LlmConfig, req: ChatRequest, opts: { signal?:
   let terminal = false;
   try {
     const adapter = adapterFor(cfg);
-    const spec = adapter.build(prepareRequest(req, cfg.capabilities ?? {}, cfg.protocol, opts.locale), cfg);
+    const prepared = prepareRequest(req, cfg.capabilities ?? {}, cfg.protocol, opts.locale);
+    const spec = adapter.build(prepared, cfg);
     const f = cfg.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
-    const res = await postWithRetry(f, spec.url, { headers: spec.headers, body: spec.body }, { ...cfg.retry, signal, secrets });
+    const post = (s: typeof spec) => postWithRetry(f, s.url, { headers: s.headers, body: s.body }, { ...cfg.retry, signal, secrets });
+    let res: Response;
+    try {
+      res = await post(spec);
+    } catch (e) {
+      // e.g. Anthropic: our default max_tokens above the model's maximum → resend once with the stated maximum
+      const retry = e instanceof LlmError && e.info.code !== "aborted" ? adapter.retryOnError?.(e.info, prepared, spec) : undefined;
+      if (!retry) throw e;
+      res = await post(retry);
+    }
     if (!res.body) throw new LlmError({ message: tz("prompt.llm.client.theResponseHadNoBody"), code: "empty_body", retryable: true });
     const ctype = res.headers.get("content-type") ?? "";
     if (ctype.includes("application/json")) {
