@@ -375,6 +375,7 @@ const en: Catalog = {
   "memory.embeddingmodelidIsMalformed": "embeddingModelId is malformed",
   "memory.enterTheMemoryContent": "Enter the memory content",
   "memory.helperModelNotFound": "Helper model not found",
+  "memory.maxContextTokensInvalid": "compaction.maxContextTokens must be a number between {min} and {max}, or empty for no cap",
   "memory.memoriesAreLimitedTo4000": "Memories are limited to 4000 characters",
   "memory.memoriesMustBe14000": "Memories must be 1–4000 characters",
   "memory.needsIdsOrAllTrue": "Needs ids or all: true",

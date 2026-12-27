@@ -11,6 +11,7 @@ import { asc, eq } from "drizzle-orm";
 import { RUN_NOTICE_RUN_SUMMARY, type Message } from "../../../shared/src/index";
 import type { Database } from "../db/client";
 import { conversations, messages, projects, settings } from "../db/schema";
+import { elideMessage, elidedIndex } from "../memory/elide";
 import { DEFAULT_LOCALE, AGENT_RULES_LOCALE, localizeStatic, pt, pz, SKILL_LOCALE, SOURCE_LOCALE, type Locale } from "../i18n";
 
 const SYSTEM_PROMPT_LINES = [
@@ -82,6 +83,8 @@ export interface AssembledContext {
   projectId: string | null;
   /** Number of branch messages replaced by the compaction summary. */
   compactedMessages?: number;
+  /** Number of branch messages whose tool outputs are sent elided (compaction stage 1). */
+  elidedMessages?: number;
 }
 
 export async function assembleContext(database: Database, conversationId: string, leafId: string, hooks: ContextHooks = {}, opts: ContextOptions = {}): Promise<AssembledContext> {
@@ -114,7 +117,21 @@ export async function assembleContext(database: Database, conversationId: string
   const fullBranch = await loadBranch(database, conversationId, leafId);
   // Compaction (M10): messages up to `summaryUpTo` are replaced by the summary while it lies on this branch.
   const cutAt = conv?.summaryUpTo ? fullBranch.findIndex((m) => m.id === conv.summaryUpTo) + 1 : 0;
-  const branch = cutAt > 0 ? fullBranch.slice(cutAt) : fullBranch;
+  // Compaction stage 1: tool outputs up to `elidedUpTo` are sent as short stubs (stored messages stay intact).
+  const elidedUntil = elidedIndex(fullBranch, conv?.elidedUpTo);
+  const shown = elidedUntil > 0 ? fullBranch.map((m, i) => (i < elidedUntil ? elideMessage(m) : m)) : fullBranch;
+  let branch = cutAt > 0 ? shown.slice(cutAt) : shown;
+  // An in-turn cut (a step boundary inside one long task) summarized the turn's user request too: keep it verbatim as
+  // the first message so the task's request never depends on the summary (the kept part starts at an assistant step).
+  let pinned = false;
+  if (cutAt > 0 && cutAt < fullBranch.length && fullBranch[cutAt].role !== "user") {
+    let u = cutAt - 1;
+    while (u >= 0 && fullBranch[u].role !== "user") u--;
+    if (u >= 0) {
+      branch = [fullBranch[u], ...branch];
+      pinned = true;
+    }
+  }
   // Run notices (system rows the loop added mid-run) reach the model as a user-side message: a system message in the
   // middle of the history isn't portable (Anthropic / Gemini hoist it into the system prompt, so the conversation would
   // end on the assistant's turn). Other system rows are never sent.
@@ -143,8 +160,12 @@ export async function assembleContext(database: Database, conversationId: string
   const memories = (await hooks.memoriesSection?.({ conversationId, projectId, query, ...(locale ? { locale } : {}) })) ?? "";
   if (memories.trim()) sections.push(pt(locale, "prompt.agent.context.relevantMemories", { memories: memories.trim() }));
 
-  if (cutAt > 0 && conv?.summary?.trim()) sections.push(pt(locale, "prompt.agent.context.summaryOfTheEarlierConversation", { summary: conv.summary.trim() }));
+  if (cutAt > 0 && conv?.summary?.trim()) {
+    const summary = pt(locale, "prompt.agent.context.summaryOfTheEarlierConversation", { summary: conv.summary.trim() });
+    // in-turn note: English in every locale (AGENT_RULES_LOCALE), like the other agent rules
+    sections.push(pinned ? `${summary}\n\n${pt(AGENT_RULES_LOCALE, "prompt.agent.context.inTurnSummaryNote")}` : summary);
+  }
   for (const sec of opts.planning ?? []) if (sec.trim()) sections.push(sec);
 
-  return { system: sections.join("\n\n"), messages: history, projectId, compactedMessages: cutAt };
+  return { system: sections.join("\n\n"), messages: history, projectId, compactedMessages: cutAt, elidedMessages: elidedUntil };
 }

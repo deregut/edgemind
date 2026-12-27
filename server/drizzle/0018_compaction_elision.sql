@@ -1,0 +1,1 @@
+ALTER TABLE "conversations" ADD COLUMN "elided_up_to" uuid;

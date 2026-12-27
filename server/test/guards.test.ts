@@ -277,6 +277,34 @@ describe("file guards", () => {
     expect(toolTexts(h.llmBodies[4])[0]).toContain('"ok":true');
   });
 
+  it("an elided read (compaction stage 1) no longer counts: the model re-reads and the edit goes through — no deadlock", async () => {
+    await settings({ taskPlanning: "off" });
+    h.script = [
+      callsReply([{ id: "bw", name: "file_write", args: { path: "big.txt", content: BIG } }]),
+      callsReply([{ id: "br", name: "file_read", args: { path: "big.txt" } }]),
+      textReply("read it"),
+    ];
+    const r1 = await h.chat({ content: "write and read", projectId: pid });
+    const conv = convOf(r1.events);
+    // compaction elided everything so far (the write's content and the read's output are stubs now)
+    const [row] = await h.t.database.db.select().from(conversations).where(eq(conversations.id, conv));
+    await h.t.database.db.update(conversations).set({ elidedUpTo: row.activeLeafId }).where(eq(conversations.id, conv));
+    h.llmBodies = [];
+    h.script = [
+      callsReply([{ id: "be1", name: "file_edit", args: { path: "big.txt", old_string: "line 0:", new_string: "line zero:" } }]),
+      callsReply([{ id: "br2", name: "file_read", args: { path: "big.txt" } }]),
+      callsReply([{ id: "be2", name: "file_edit", args: { path: "big.txt", old_string: "line 0:", new_string: "line zero:" } }]),
+      textReply("edited"),
+    ];
+    const r2 = await h.chat({ conversationId: conv, content: "edit it", projectId: pid });
+    expect(lastEvent(r2.events)).toMatchObject({ type: "done", status: "completed" });
+    // the model saw stubs for the old read / write, so the edit asked for a fresh read first
+    expect(JSON.stringify(h.llmBodies[0].messages)).toContain("Earlier output of file_read elided to save context");
+    expect(toolTexts(h.llmBodies[1])[0]).toContain("big.txt already exists and you haven't read it in this conversation");
+    expect(toolTexts(h.llmBodies[2])[0]).not.toMatch(/Blocked|elided/); // file_read is never blocked
+    expect(toolTexts(h.llmBodies[3])[0]).toContain('"ok":true');
+  });
+
   it("truncation: big shrink or placeholder lines need allowShrink + reason; with read-before-write it's ONE combined error", async () => {
     await settings({ taskPlanning: "off" });
     h.script = [callsReply([{ id: "w1", name: "file_write", args: { path: "big.txt", content: BIG } }]), textReply("ok")];
