@@ -67,6 +67,20 @@ export interface Checkpoint {
   guards?: GuardState;
   /** Set for interactive turns (POST /api/chat): only these may pause for a plan review. */
   interactive?: boolean;
+  /**
+   * 0.4.3 compaction trigger (Codex-style): the active context the provider reported for the last model call (input incl.
+   * cached / cache-write + output) and the assistant message it produced; what was appended after it is estimated.
+   * Cleared when compaction changes the history or a call reports no usage. Kept across segments / background resumes.
+   */
+  ctxUsage?: { tokens: number; afterId: string };
+  /** The current step was already retried once after a provider context-overflow rejection. */
+  overflowRetried?: boolean;
+  /** Back-to-back compactions (thrashing guard): how many in a row and the model step of the last one. */
+  compactStreak?: { count: number; lastStep: number };
+  /** Reason of the last failed compaction notice (a repeat with nothing new to cut is not shown again). */
+  lastCompactFail?: string;
+  /** Window a provider named when it rejected a too-long prompt (model without a configured context length). */
+  learnedWindow?: number;
 }
 
 export interface FileSyncState {

@@ -153,7 +153,10 @@ export interface MemorySettingsDTO {
   embeddingModelId: string | null;
   compaction: {
     enabled: boolean;
-    /** Compact when the prompt exceeds this share of the model's context window. */
+    /**
+     * Compact when the active context (last call's provider-reported input + output, plus an estimate of what was added
+     * since) reaches this share of the effective window — also capped at window − max(15%, 16,000) (output reserve).
+     */
     threshold: number;
     /** Context window assumed when the model has none configured. */
     defaultContextTokens: number;
@@ -174,5 +177,5 @@ export const DEFAULT_MEMORY_SETTINGS: MemorySettingsDTO = {
   autoExtract: true,
   helperModelId: null,
   embeddingModelId: null,
-  compaction: { enabled: true, threshold: 0.7, defaultContextTokens: 128_000, keepRecentRatio: 0.25, maxContextTokens: 200_000 },
+  compaction: { enabled: true, threshold: 0.9, defaultContextTokens: 128_000, keepRecentRatio: 0.25, maxContextTokens: 200_000 },
 };

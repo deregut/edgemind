@@ -134,6 +134,13 @@
       "when": 1798347773146,
       "tag": "0018_compaction_elision",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798356155741,
+      "tag": "0019_compaction_visibility",
+      "breakpoints": true
     }
   ]
 }

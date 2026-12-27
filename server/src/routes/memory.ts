@@ -11,15 +11,17 @@
  */
 import type { Hono } from "hono";
 import { and, desc, eq, ilike, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import type { MemoryDTO, MemorySettingsDTO } from "../../../shared/src/index";
+import type { CompactionNoticeDTO, MemoryDTO, MemorySettingsDTO } from "../../../shared/src/index";
 import type { AppDeps, Ctx, HonoEnv } from "../context";
-import { conversations, memories, messages, models, projects } from "../db/schema";
+import { conversations, memories, messages, models, projects, runs } from "../db/schema";
 import { BadInput } from "../lib/errors";
 import { getSetting, setSetting } from "../lib/settings";
-import { getMemorySettings, helperModel, maybeCompact, normalizeMemorySettings } from "../memory";
+import { compactionBudget, estimateTokens, getMemorySettings, helperModel, maybeCompact, messageTokens, normalizeMemorySettings } from "../memory";
+import { assembleContext } from "../agent/context";
+import { appendCompactionLog, newNoticeId } from "../agent/compaction-log";
 import { embedFields, resolveEmbedder } from "../tools/memory";
 import { resolveModel, usableModelId } from "../llm";
-import { lmsg, tr } from "../i18n";
+import { lmsg, requestLocale, tr } from "../i18n";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (v: unknown): v is string => typeof v === "string" && UUID.test(v);
@@ -173,6 +175,10 @@ export function mountMemory(app: Hono<HonoEnv>, deps: AppDeps) {
     const database = c.get("database");
     const [conv] = await database.db.select().from(conversations).where(eq(conversations.id, id)).limit(1);
     if (!conv?.activeLeafId) return c.json({ error: "not_found", message: tr(c, "memory.conversationNotFoundOrEmpty") }, 404);
+    // never compact under a run that is still working on this branch (0.4.3: 壓縮現在 in the chat menu)
+    const [open] = await database.db.select({ id: runs.id }).from(runs)
+      .where(and(eq(runs.conversationId, id), inArray(runs.status, ["pending", "running", "waiting_approval", "stopping"]))).limit(1);
+    if (open) return c.json({ error: "run_active", message: tr(c, "compaction.runActive") }, 409);
     const [lastModel] = await database.db.select({ m: messages.modelId }).from(messages)
       .where(and(eq(messages.conversationId, id), sql`${messages.modelId} IS NOT NULL`)).orderBy(desc(messages.createdAt)).limit(1);
     let modelId: string | null = null;
@@ -183,8 +189,28 @@ export function mountMemory(app: Hono<HonoEnv>, deps: AppDeps) {
     const helper = await helperModel(database, c.get("encKey"), deps.fetch, modelId);
     if (!helper) throw new BadInput(lmsg("memory.noModelAvailableToWrite"));
     const model = modelId ? await resolveModel(database, c.get("encKey"), modelId, deps.fetch).catch(() => helper) : helper;
-    const r = await maybeCompact(database, id, conv.activeLeafId, model, { force: true, helper });
+    const s = await getMemorySettings(database);
+    const b = compactionBudget(model, s);
+    const measure = async () => {
+      const ctx = await assembleContext(database, id, conv.activeLeafId!, {}, { keepUserTokens: b.userKeep }).catch(() => null);
+      return ctx ? estimateTokens(ctx.system) + ctx.messages.reduce((n, m) => n + messageTokens(m), 0) : undefined;
+    };
+    const beforeTokens = await measure();
+    const r = await maybeCompact(database, id, conv.activeLeafId, model, { force: true, helper, locale: requestLocale(c) });
+    const afterTokens = r.compacted ? await measure() : undefined;
+    const reason = r.reason ?? (r.compacted ? undefined : "nothing_to_cut");
+    const notice: CompactionNoticeDTO = {
+      id: newNoticeId(), at: new Date().toISOString(), source: "manual", ok: r.compacted && !reason, anchorId: conv.activeLeafId, runId: null,
+      ...(r.summarizedMessages ? { summarizedMessages: r.summarizedMessages } : {}),
+      ...(r.elidedMessages ? { elidedMessages: r.elidedMessages } : {}),
+      ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+      ...(afterTokens !== undefined ? { afterTokens } : {}),
+      budget: b.budget, window: b.window,
+      ...(reason ? { reason } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    };
+    await appendCompactionLog(database, id, notice);
     const [fresh] = await database.db.select({ summary: conversations.summary, upTo: conversations.summaryUpTo }).from(conversations).where(eq(conversations.id, id));
-    return c.json({ ...r, summary: fresh?.summary ?? null, summaryUpTo: fresh?.upTo ?? null });
+    return c.json({ ...r, notice, summary: fresh?.summary ?? null, summaryUpTo: fresh?.upTo ?? null });
   });
 }

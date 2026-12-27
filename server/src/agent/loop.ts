@@ -13,16 +13,16 @@
  * error result), and each model step / tool batch is its own message row chained by parent_id.
  */
 import { and, eq, ne, sql } from "drizzle-orm";
-import type { AgentEvent, ChatRequest, PendingApprovalDTO, PermissionMode, ProjectGeneration, RunStatus } from "../../../shared/src/index";
+import type { AgentEvent, ChatRequest, CompactionNoticeDTO, CompactionSource, ContextUsageDTO, PendingApprovalDTO, PermissionMode, ProjectGeneration, RunStatus } from "../../../shared/src/index";
 import { TERMINAL_RUN_STATUSES } from "../../../shared/src/index";
 import type { Database } from "../db/client";
 import { auditLogs, projects, runSteps, toolApprovals } from "../db/schema";
 import { getFullModeCaps, getModelPrices, getProjectFileSync } from "../lib/settings";
 import { recordLlmUsage, spendStatus } from "../usage";
-import { AssistantBuilder, localizeLlmError, resolveModel, streamChat, type Fetch, type ResolvedModel, type RetryOptions } from "../llm";
+import { AssistantBuilder, contextOverflow, localizeLlmError, resolveModel, streamChat, type Fetch, type ResolvedModel, type RetryOptions } from "../llm";
 import { assembleContext, type ContextHooks } from "./context";
 import { buildMcpTools, mcpRisks } from "../mcp/service";
-import { compactionBudget, estimateTokens, getMemorySettings, helperModel, maybeCompact, memoryRecaller, messageTokens } from "../memory";
+import { compactionBudget, estimateTokens, getMemorySettings, helperModel, maybeCompact, memoryRecaller, messageTokens, type CompactionBudget, type CompactResult } from "../memory";
 import { evaluate, loadGrants, loadPolicies, resolveMode, type Policy } from "./permissions";
 import {
   appendStep, claimRun, getRun, heartbeat, insertMessage, lastStepSeq, lastStepTokens, runUsage, saveRun, setPartial, toMessageDTO, transition,
@@ -37,7 +37,8 @@ import {
 } from "./guards";
 import { openTodos, readTodos, todoWrites } from "../tools/misc";
 import { resolveRunOptions, storedGeneration } from "../lib/generation";
-import { DEFAULT_LOCALE, AGENT_RULES_LOCALE, LocalizedError, SOURCE_LOCALE, deploymentLocale, errorText, lmsg, localizeKnown, pt, type Locale } from "../i18n";
+import { DEFAULT_LOCALE, AGENT_RULES_LOCALE, LocalizedError, SOURCE_LOCALE, deploymentLocale, errorText, lmsg, localizeKnown, pt, render, type Locale } from "../i18n";
+import { appendCompactionLog, newNoticeId, saveContextUsage } from "./compaction-log";
 
 export interface AgentEnv {
   database: Database;
@@ -106,6 +107,9 @@ export function abortLocalRun(runId: string): boolean {
   return true;
 }
 
+/** Back-to-back compactions allowed before a run stops with a thrashing error (Claude Code stops "several" times in). */
+export const MAX_COMPACT_STREAK = 3;
+
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 function capResult(result: unknown, max: number, locale?: Locale): unknown {
@@ -116,9 +120,26 @@ function capResult(result: unknown, max: number, locale?: Locale): unknown {
   } catch {
     s = String(result);
   }
-  if (s.length <= max) return result;
-  return pt(locale, "prompt.agent.loop.contentTooLongTruncatedOriginal", { max: s.slice(0, max), p1: s.length });
+  // Characters, then estimated tokens (0.4.3, like Codex's per-output token cap): CJK text counts ~1 token per character,
+  // so a character cap alone let a CJK tool output be ~4× larger in tokens than the same cap in English.
+  let keep = Math.min(s.length, max);
+  const maxTokens = Math.max(MAX_TOOL_RESULT_TOKENS, Math.ceil(max / 4));
+  if (estimateTokens(s.slice(0, keep)) > maxTokens) {
+    let lo = 0;
+    let hi = keep;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (estimateTokens(s.slice(0, mid)) <= maxTokens) lo = mid;
+      else hi = mid - 1;
+    }
+    keep = lo;
+  }
+  if (keep >= s.length) return result;
+  return pt(locale, "prompt.agent.loop.contentTooLongTruncatedOriginal", { max: s.slice(0, keep), p1: s.length });
 }
+
+/** Estimated-token cap of one stored tool result (= the 50,000-character default in English text; more when the character cap is raised). */
+export const MAX_TOOL_RESULT_TOKENS = 12_500;
 
 function anySignal(signals: AbortSignal[]): AbortSignal {
   const ac = new AbortController();
@@ -453,8 +474,76 @@ async function segmentBody(
   /** Something was persisted in this segment (a model step or a batch of tool results): pausing now still advances. */
   let progressed = false;
   const fileCache = new Map<string, Part>();
-  let lastInputTokens = 0;
   const memSettings = await getMemorySettings(db);
+
+  /**
+   * One compaction attempt before / around a model step (0.4.3). Records a visible notice (chat timeline, run step,
+   * compaction log), keeps the thrashing guard, and re-measures the context after it. `reassemble` rebuilds the step's
+   * context and returns its new estimate. `outcome` is set when the run must end here (stop, deadline, thrashing).
+   */
+  const compactStep = async (
+    source: CompactionSource,
+    m: { active: number; estPrompt: number; cb: CompactionBudget; target?: number; reassemble: () => Promise<number> },
+  ): Promise<{ compacted: boolean; afterTokens?: number; outcome?: SegmentOutcome }> => {
+    const target = m.target ?? m.cb.budget;
+    const base: Omit<CompactionNoticeDTO, "ok"> = {
+      id: newNoticeId(), at: new Date().toISOString(), source, anchorId: cp.leafId, runId,
+      beforeTokens: m.active, budget: m.cb.budget, window: m.cb.window,
+    };
+    const record = async (notice: CompactionNoticeDTO) => {
+      await appendStep(db, runId, notice.ok ? "compacted" : "compaction_failed", notice);
+      await appendCompactionLog(db, conversationId, notice).catch(() => {});
+      emit({ type: "compaction", notice });
+    };
+    // Thrashing guard (Claude Code): the context refilled to the limit right after compacting, several times in a row.
+    const prev = cp.compactStreak;
+    const streak = prev && stepCount - prev.lastStep <= 1 ? prev.count + 1 : 1;
+    if (streak > MAX_COMPACT_STREAK) {
+      const text = render(locale, lmsg("compaction.thrashing", { n: MAX_COMPACT_STREAK }));
+      await record({ ...base, ok: false, reason: "thrashing", error: text });
+      await appendStep(db, runId, "error", { message: text, code: "compaction_thrashing" });
+      emit({ type: "error", error: { message: text, code: "compaction_thrashing", retryable: false } });
+      return { compacted: false, outcome: await finalize("failed", "compaction_thrashing", text) };
+    }
+    emit({ type: "compaction-start", source });
+    await appendStep(db, runId, "compaction_start", { source, beforeTokens: m.active, budget: m.cb.budget, window: m.cb.window });
+    let r: CompactResult;
+    try {
+      const helper = memSettings.helperModelId ? await helperModel(db, env.encKey, env.fetch, null) : null;
+      r = await maybeCompact(db, conversationId, cp.leafId, model, {
+        promptTokens: m.estPrompt, activeTokens: m.active, targetTokens: target, learnedWindow: cp.learnedWindow ?? null,
+        signal: workSignal, helper, locale, runId,
+      });
+    } catch (e) {
+      if (workSignal.aborted) return { compacted: false, outcome: stopSignal.aborted ? await finalizeStopped() : await pause("deadline") };
+      r = { compacted: false, reason: "summary_failed", error: errorText(locale, e) };
+    }
+    let afterTokens: number | undefined;
+    // a failed summary counts toward the guard too: retrying it every step would loop just the same
+    if (r.compacted || r.reason === "summary_failed") cp.compactStreak = { count: streak, lastStep: stepCount };
+    if (r.compacted) {
+      cp.ctxUsage = undefined; // the provider's last count no longer describes the history
+      const est = await m.reassemble();
+      const scale = m.estPrompt > 0 ? Math.min(4, Math.max(0.5, m.active / m.estPrompt)) : 1;
+      afterTokens = Math.round(est * scale);
+    }
+    const reason = r.reason ?? (afterTokens !== undefined && afterTokens >= target ? "still_over_budget" : undefined);
+    const ok = r.compacted && !reason;
+    const notice: CompactionNoticeDTO = {
+      ...base, ok,
+      ...(r.elidedMessages ? { elidedMessages: r.elidedMessages } : {}),
+      ...(r.summarizedMessages ? { summarizedMessages: r.summarizedMessages } : {}),
+      ...(afterTokens !== undefined ? { afterTokens } : {}),
+      ...(reason ? { reason } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    };
+    // Nothing new to cut on consecutive steps: one visible notice is enough (a new kind of failure shows again).
+    const repeat = !ok && !r.compacted && source === "auto" && cp.lastCompactFail === reason;
+    if (!repeat) await record(notice);
+    cp.lastCompactFail = ok ? undefined : reason;
+    await saveCp();
+    return { compacted: r.compacted, ...(afterTokens !== undefined ? { afterTokens } : {}) };
+  };
   const hooks: ContextHooks = {
     ...env.hooks,
     memoriesSection: env.hooks?.memoriesSection ?? memoryRecaller({ database: db, encKey: env.encKey, fetch: env.fetch ?? ((...a) => fetch(...a)), runId }),
@@ -790,28 +879,23 @@ async function segmentBody(
 
     // ---------- 3. model step ----------
     const planning = planningSections(guardCfg, todoUsable ? await conversationTodos(db, conversationId) : [], cp.guards ?? {}, todoUsable);
-    let ctx = await assembleContext(db, conversationId, cp.leafId, hooks, { httpUnavailable, locale, storage: env.storage, projectFileSync: fileSyncSetting, planning });
+    const cb = compactionBudget(model, memSettings, cp.learnedWindow);
+    const ctxOpts = { httpUnavailable, locale, storage: env.storage, projectFileSync: fileSyncSetting, planning, keepUserTokens: cb.userKeep };
+    let ctx = await assembleContext(db, conversationId, cp.leafId, hooks, { ...ctxOpts, tailAfterId: cp.ctxUsage?.afterId ?? null });
     const tools = registry.defs((t) => toolAvailable(t) && (mode === "plan" ? t.risk === "read" : true), locale);
-    // Compaction (M10): when the prompt nears the working context (the model's window capped by maxContextTokens),
-    // elide old tool outputs and, if that is not enough, summarize the older part — also inside one long task.
-    {
-      const fixed = estimateTokens(ctx.system) + estimateTokens(JSON.stringify(tools));
-      const est = fixed + ctx.messages.reduce((n, m) => n + messageTokens(m), 0);
-      const slack = Math.max(0, lastInputTokens - est); // provider-reported size beats the estimate
-      const { budget } = compactionBudget(model, memSettings);
-      if (memSettings.compaction.enabled && est + slack > budget) {
-        try {
-          const helper = memSettings.helperModelId ? await helperModel(db, env.encKey, env.fetch, null) : null;
-          const r = await maybeCompact(db, conversationId, cp.leafId, model, { systemTokens: fixed + slack, signal: workSignal, helper, locale });
-          if (r.compacted) {
-            await appendStep(db, runId, "compacted", { ...(r.summarizedMessages ? { summarizedMessages: r.summarizedMessages } : {}), ...(r.elidedMessages ? { elidedMessages: r.elidedMessages } : {}) });
-            ctx = await assembleContext(db, conversationId, cp.leafId, hooks, { httpUnavailable, locale, storage: env.storage, projectFileSync: fileSyncSetting, planning });
-          }
-        } catch (e) {
-          if (workSignal.aborted) return stopSignal.aborted ? finalizeStopped() : pause("deadline");
-          await appendStep(db, runId, "compaction_failed", { error: (e as Error).message });
-        }
-      }
+    // Compaction trigger (0.4.3, Codex-style): the active context is the last call's provider-reported tokens (input incl.
+    // cached + output) plus an estimate of what was appended since; with no usable report, an estimate of the whole prompt.
+    // Compact when it reaches the budget (threshold × effective window, at most window − output reserve).
+    const toolTokens = estimateTokens(JSON.stringify(tools));
+    // re-measured after a compaction too: the summary moves into the system prompt
+    const estimatePrompt = () => estimateTokens(ctx.system) + toolTokens + ctx.messages.reduce((n, m) => n + messageTokens(m), 0);
+    let estPrompt = estimatePrompt();
+    let active = cp.ctxUsage && ctx.tailTokens !== undefined ? cp.ctxUsage.tokens + ctx.tailTokens : estPrompt;
+    if (memSettings.compaction.enabled && active >= cb.budget) {
+      const r = await compactStep("auto", { active, estPrompt, cb, reassemble: async () => { ctx = await assembleContext(db, conversationId, cp.leafId, hooks, ctxOpts); return estimatePrompt(); } });
+      if (r.outcome) return r.outcome;
+      estPrompt = estimatePrompt();
+      if (r.compacted) active = r.afterTokens ?? estPrompt;
     }
     if (env.storage) ctx.messages = await resolveFileParts(env.storage, ctx.messages, fileCache, locale);
     // Generation options: message options → project parameters → nothing (an unset field is never sent).
@@ -852,7 +936,6 @@ async function segmentBody(
       }
       // The provider billed this attempt even though it was cut: record what it reported.
       if (b.usage) {
-        lastInputTokens = b.usage.inputTokens ?? 0;
         await recordLlmUsage(db, { providerId: model.providerId, model: model.model, modelRowId: model.modelRowId, runId, conversationId, usage: b.usage }, prices).catch(() => {});
       }
       if (opts.backgroundOnDeadline && run.mode === "stream") {
@@ -881,8 +964,32 @@ async function segmentBody(
     }
 
     if (b.usage) {
-      lastInputTokens = b.usage.inputTokens ?? 0;
       await recordLlmUsage(db, { providerId: model.providerId, model: model.model, modelRowId: model.modelRowId, runId, conversationId, usage: b.usage }, prices);
+    }
+
+    // Overflow recovery (0.4.3, like Claude Code / OpenCode): the provider rejected the prompt as longer than the model's
+    // window → compact toward 70% of the rejected size and redo the step once; a second rejection is a visible error.
+    const overflow = b.error && !b.text ? contextOverflow(b.error) : null;
+    if (overflow) {
+      if (overflow.max && !model.contextLength) cp.learnedWindow = overflow.max;
+      const rejected = overflow.requested ?? Math.max(active, estPrompt);
+      if (!cp.overflowRetried && memSettings.compaction.enabled) {
+        cp.overflowRetried = true;
+        const ob = compactionBudget(model, memSettings, cp.learnedWindow);
+        const r = await compactStep("overflow", {
+          active: rejected, estPrompt, cb: ob, target: Math.min(Math.floor(rejected * 0.7), ob.budget),
+          reassemble: async () => { ctx = await assembleContext(db, conversationId, cp.leafId, hooks, ctxOpts); return estimatePrompt(); },
+        });
+        if (r.outcome) return r.outcome;
+        if (r.compacted) {
+          await saveCp();
+          continue; // redo the step with the compacted history
+        }
+      }
+      const text = render(locale, lmsg(memSettings.compaction.enabled ? "compaction.contextOverflow" : "compaction.contextOverflowCompactionOff", { error: b.error!.message }));
+      await appendStep(db, runId, "error", { message: text, code: "context_overflow" });
+      emit({ type: "error", error: { message: text, code: "context_overflow", retryable: false } });
+      return finalize("failed", "context_overflow", text);
     }
 
     if (b.error) {
@@ -900,8 +1007,30 @@ async function segmentBody(
     const msg = b.message();
     stepCount++;
     cp.deadlineRetries = 0;
+    cp.overflowRetried = false;
+    // Context usage (0.4.3): what this call really used, shown live and kept for the indicator / step details.
+    {
+      const u = b.usage;
+      const inputTokens = u?.inputTokens ?? 0;
+      const outputTokens = u?.outputTokens ?? 0;
+      const usage: ContextUsageDTO = {
+        at: new Date().toISOString(), runId, step: stepCount,
+        tokens: u ? inputTokens + outputTokens : estPrompt + messageTokens(msg), inputTokens: u ? inputTokens : estPrompt, outputTokens: u ? outputTokens : messageTokens(msg),
+        ...(u?.cachedInputTokens ? { cachedInputTokens: u.cachedInputTokens } : {}),
+        ...(u ? {} : { estimated: true }),
+        window: cb.window, budget: cb.budget, contextLength: model.contextLength ?? null,
+        ...(cp.learnedWindow ? { learnedWindow: cp.learnedWindow } : {}),
+        defaultContextTokens: memSettings.compaction.defaultContextTokens, maxContextTokens: memSettings.compaction.maxContextTokens,
+        threshold: memSettings.compaction.threshold, compactionEnabled: memSettings.compaction.enabled,
+      };
+      await appendStep(db, runId, "usage", usage);
+      await saveContextUsage(db, conversationId, usage).catch(() => {});
+      emit({ type: "context-usage", usage });
+    }
     if (!msg.parts.length) return finalize("completed", b.finish ?? "empty");
     const row = await insertMessage(db, { conversationId, parentId: cp.leafId, role: "assistant", parts: msg.parts, runId, modelId: model.modelRowId });
+    // Provider-reported active context: input (incl. cached) + output, covering everything up to this message.
+    cp.ctxUsage = b.usage && (b.usage.inputTokens ?? 0) > 0 ? { tokens: (b.usage.inputTokens ?? 0) + (b.usage.outputTokens ?? 0), afterId: row.id } : undefined;
     const dto = toMessageDTO(row);
     await appendStep(db, runId, "message", { message: dto, finish: b.finish, usage: b.usage });
     if (live) await setPartial(db, runId, null).catch(() => {}); // the message step supersedes it

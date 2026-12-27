@@ -10,7 +10,7 @@
  */
 import type { Hono } from "hono";
 import { and, asc, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
-import type { AgentEvent, ApprovalDecision, ClientToolResult, Part, RunStatus } from "../../../shared/src/index";
+import type { AgentEvent, ApprovalDecision, ClientToolResult, CompactionNoticeDTO, Part, RunStatus } from "../../../shared/src/index";
 import { CODE_OUTPUT_CAP, TERMINAL_RUN_STATUSES } from "../../../shared/src/index";
 import type { AppDeps, Ctx, HonoEnv } from "../context";
 import { runInBackground } from "../context";
@@ -22,7 +22,8 @@ import { abortLocalRun, closeStoppedRun, driveRun, pendingApprovals, runSegment,
 import { appendStep, getRun, insertMessage, isCapFinish, runUsage, STALE_LEASE_MS, toMessageDTO, transition, type Checkpoint, type RunOptions, type RunPartial } from "../agent/store";
 import { builtinRegistry } from "../agent/tools";
 import { readTodos } from "../tools/misc";
-import { extractMemories } from "../memory";
+import { compactionBudget, extractMemories, getMemorySettings } from "../memory";
+import { compactionLogOf } from "../agent/compaction-log";
 import { fileStore } from "./files";
 import { ensureBuiltinSkills } from "../skills/builtin";
 import { SkillStore } from "../skills/store";
@@ -602,6 +603,10 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
           if (row.kind === "message" && pl?.message) emit({ type: "message", message: pl.message }, row.seq);
           else if (row.kind === "tool_result") emit({ type: "tool-result", callId: pl?.callId, name: pl?.name, result: pl?.result, isError: pl?.isError }, row.seq);
           else if (row.kind === "error") emit({ type: "error", error: pl?.error ?? { message: String(pl?.message ?? tr(c, "common.runFailed")), code: "internal" } }, row.seq);
+          // 0.4.3 compaction visibility: start / result notices and the context usage of each model call
+          else if (row.kind === "compaction_start") emit({ type: "compaction-start", source: pl?.source ?? "auto" }, row.seq);
+          else if (row.kind === "compacted" || row.kind === "compaction_failed") emit({ type: "compaction", notice: noticeFromStep(row.kind, pl, row.id, id, row.createdAt) }, row.seq);
+          else if (row.kind === "usage" && pl && typeof pl.tokens === "number") emit({ type: "context-usage", usage: pl }, row.seq);
         }
         if (run.status === "running") {
           const p = run.partial as RunPartial | null;
@@ -773,6 +778,44 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
       activeRun,
       // the model's current to-do list (rebuilds the To-do panel after a reload); [] when it never wrote one
       todos: readTodos(conv.todos),
+      // 0.4.3: compaction notices (anchored in the timeline) and the active context after the latest model call
+      compactions: compactionLogOf(conv.compactionLog),
+      contextUsage: conv.contextUsage ?? null,
+    });
+  });
+
+  /**
+   * GET /conversations/:id/context?modelId= — context diagnostics (0.4.3): the compaction settings as they apply to the
+   * conversation's model (effective window, budget, whether the context length is known), the latest active context,
+   * each model call's usage in the recent runs, and the compaction notices.
+   */
+  app.get("/conversations/:id/context", async (c) => {
+    const id = c.req.param("id");
+    if (!isUuid(id)) return c.json({ error: "not_found" }, 404);
+    const database = c.get("database");
+    const [conv] = await database.db.select().from(conversations).where(eq(conversations.id, id)).limit(1);
+    if (!conv) return c.json({ error: "not_found", message: tr(c, "common.conversationNotFound") }, 404);
+    const recent = await database.db.select({ id: runs.id, modelId: runs.modelId }).from(runs).where(eq(runs.conversationId, id)).orderBy(desc(runs.createdAt)).limit(3);
+    const [lastRun] = recent;
+    const q = c.req.query("modelId");
+    const modelId = q && isUuid(q) ? q : conv.modelId ?? lastRun?.modelId ?? null;
+    const [m] = modelId ? await database.db.select({ contextLength: models.contextLength }).from(models).where(eq(models.id, modelId)).limit(1) : [];
+    const s = await getMemorySettings(database);
+    const learned = lastRun ? ((await getRun(database, lastRun.id))?.checkpoint as Checkpoint | null)?.learnedWindow ?? null : null;
+    const b = compactionBudget({ contextLength: m?.contextLength ?? null }, s, learned);
+    const steps = recent.length
+      ? await database.db.select({ payload: runSteps.payload }).from(runSteps)
+        .where(and(inArray(runSteps.runId, recent.map((r) => r.id)), eq(runSteps.kind, "usage"))).orderBy(desc(runSteps.createdAt)).limit(100)
+      : [];
+    return c.json({
+      settings: {
+        window: b.window, budget: b.budget, contextLength: m?.contextLength ?? null, contextLengthKnown: b.contextLengthKnown,
+        learnedWindow: learned, defaultContextTokens: s.compaction.defaultContextTokens, maxContextTokens: s.compaction.maxContextTokens,
+        threshold: s.compaction.threshold, compactionEnabled: s.compaction.enabled,
+      },
+      usage: conv.contextUsage ?? null,
+      calls: steps.map((r) => r.payload).reverse(),
+      compactions: compactionLogOf(conv.compactionLog),
     });
   });
 
@@ -838,5 +881,16 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
     decide(c, runId, toolCallId, decision, answer) {
       return answer !== undefined ? decide(c, runId, toolCallId, "question", "allow_once", answer) : decide(c, runId, toolCallId, "approval", decision);
     },
+  };
+}
+
+/** A compaction run step as a timeline notice (0.4.2 steps had no id / ok: rebuilt from the step). */
+function noticeFromStep(kind: string, pl: any, stepId: string, runId: string, at: Date): CompactionNoticeDTO {
+  if (pl && typeof pl.id === "string" && typeof pl.ok === "boolean") return pl as CompactionNoticeDTO;
+  return {
+    id: stepId, at: at.toISOString(), source: "auto", ok: kind === "compacted", anchorId: null, runId,
+    ...(pl?.elidedMessages ? { elidedMessages: pl.elidedMessages } : {}),
+    ...(pl?.summarizedMessages ? { summarizedMessages: pl.summarizedMessages } : {}),
+    ...(pl?.error ? { error: String(pl.error), reason: "error" } : {}),
   };
 }

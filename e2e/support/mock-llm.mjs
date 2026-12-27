@@ -11,6 +11,10 @@
 // A first user message containing 規劃測試 (task planning, 0.3.0): tries file_write before planning (refused by the plan
 // gate), writes a two-item plan with todo, writes plan-test.txt, marks item 1 done with a verification, reads the file
 // back, marks item 2 done and answers 「規劃測試完成。」. Each step is chosen by how many tool calls it made so far.
+// A first user message containing 壓縮測試 (0.4.3 compaction notices): three `echo` steps with long (elidable) outputs,
+// the third reporting usage of 45,000 prompt tokens (over the threshold of a 60,000-token model), then 「壓縮測試完成。」.
+// 壓縮失敗 does the same with long assistant text and short tool outputs (only a summary could help) and the
+// summarizer (a tool-less request whose system prompt starts with "You compress") answers HTTP 500.
 import http from "node:http";
 
 const port = Number(process.env.MOCK_LLM_PORT ?? 8790);
@@ -73,9 +77,15 @@ http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ id: "c", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "測試標題" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
     }
+    const sys = msgs.find((m) => m.role === "system");
+    const summarizer = !body.tools?.length && sys && textOf(sys).startsWith("You compress");
+    if (summarizer && textOf(msgs.find((m) => m.role === "user")).includes("壓縮失敗")) {
+      res.writeHead(500, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: { message: "mock summarizer failure" } }));
+    }
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
     const firstUser = textOf(msgs.find((m) => m.role === "user")).trim();
-    const sys = msgs.find((m) => m.role === "system");
+    let usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
     if (firstUser) systems.set(firstUser, [...(systems.get(firstUser) ?? []), sys ? textOf(sys) : ""]);
     if (firstUser) {
       const p = {};
@@ -95,7 +105,20 @@ http.createServer(async (req, res) => {
       chunk(res, { content: text });
       chunk(res, {}, "stop");
     };
-    if (firstUser.includes("規劃測試")) {
+    if (summarizer) {
+      say("- Objective: the compaction test\n- Work state: three echo steps done\n- Next step: answer");
+    } else if (firstUser.includes("壓縮測試") || firstUser.includes("壓縮失敗")) {
+      const done = msgs.filter((m) => m.role === "tool").length;
+      const failing = firstUser.includes("壓縮失敗");
+      if (done >= 3) say("壓縮測試完成。");
+      else {
+        const id = `call_${Date.now().toString(36)}_${done}`;
+        chunk(res, { role: "assistant", content: failing ? `第 ${done + 1} 步：${"這是一段很長的說明文字。".repeat(150)}` : null, tool_calls: [{ index: 0, id, type: "function", function: { name: "echo", arguments: "" } }] });
+        chunk(res, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ text: failing ? `第 ${done + 1} 步` : `第 ${done + 1} 步：${"很長的工具輸出內容。".repeat(80)}` }) } }] });
+        chunk(res, {}, "tool_calls");
+        if (done === 2) usage = { prompt_tokens: 45_000, completion_tokens: 20, total_tokens: 45_020 };
+      }
+    } else if (firstUser.includes("規劃測試")) {
       const made = msgs.filter((m) => m.role === "assistant" && m.tool_calls?.length).length;
       const steps = [
         () => toolCall("file_write", { path: "plan-test.txt", content: "planned" }),
@@ -163,7 +186,7 @@ http.createServer(async (req, res) => {
       chunk(res, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ language: "python", code: CODE }) } }] });
       chunk(res, {}, "tool_calls");
     }
-    res.write(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`);
+    res.write(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [], usage })}\n\n`);
     res.end("data: [DONE]\n\n");
     return;
   }

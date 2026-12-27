@@ -11,7 +11,7 @@ import { asc, eq } from "drizzle-orm";
 import { RUN_NOTICE_RUN_SUMMARY, type Message } from "../../../shared/src/index";
 import type { Database } from "../db/client";
 import { conversations, messages, projects, settings } from "../db/schema";
-import { elideMessage, elidedIndex } from "../memory/elide";
+import { elideMessage, elidedIndex, estimateTokens, messageTokens } from "../memory/elide";
 import { DEFAULT_LOCALE, AGENT_RULES_LOCALE, localizeStatic, pt, pz, SKILL_LOCALE, SOURCE_LOCALE, type Locale } from "../i18n";
 
 const SYSTEM_PROMPT_LINES = [
@@ -49,6 +49,13 @@ export interface ContextOptions {
   projectFileSync?: boolean;
   /** Task planning sections ("# Task planning" rule, "# Current plan"), already rendered (agent/guards.ts). */
   planning?: string[];
+  /**
+   * After a summary: tokens of the summarized part's user messages kept verbatim, newest first (Codex keeps ~20,000).
+   * Absent / 0 = none.
+   */
+  keepUserTokens?: number;
+  /** Also estimate the sent messages after this one (`tailTokens`): what was added since the last provider-reported call. */
+  tailAfterId?: string | null;
 }
 
 /** A `system`-role message row the agent loop added mid-run (run notice, e.g. the file-sync check). */
@@ -60,6 +67,26 @@ export const isRunSummary = (r: Pick<MessageRow, "role" | "parts">): boolean =>
   r.role === "system" && r.parts.some((p) => p.type === "text" && p.notice === RUN_NOTICE_RUN_SUMMARY);
 
 export type MessageRow = typeof messages.$inferSelect;
+
+/**
+ * The user messages of a summarized prefix kept verbatim, newest first until `maxTokens`, rendered oldest first; the
+ * pinned request (index `skip`, already sent as a message) is left out. Empty when nothing fits.
+ */
+export function keptUserMessages(prefix: Pick<MessageRow, "role" | "parts">[], maxTokens: number, skip = -1): string {
+  if (maxTokens <= 0) return "";
+  const out: string[] = [];
+  let used = 0;
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    if (i === skip || prefix[i].role !== "user") continue;
+    const text = prefix[i].parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n").trim();
+    if (!text) continue;
+    const n = estimateTokens(text);
+    if (used + n > maxTokens) break;
+    used += n;
+    out.unshift(`- ${text.replace(/\n/g, "\n  ")}`);
+  }
+  return out.join("\n");
+}
 
 /** Walk parent pointers from `leafId` to the root; returns root → leaf. */
 export async function loadBranch(database: Database, conversationId: string, leafId: string | null): Promise<MessageRow[]> {
@@ -85,6 +112,8 @@ export interface AssembledContext {
   compactedMessages?: number;
   /** Number of branch messages whose tool outputs are sent elided (compaction stage 1). */
   elidedMessages?: number;
+  /** Estimated tokens of the messages sent after `opts.tailAfterId` (undefined when it is not on the sent branch). */
+  tailTokens?: number;
 }
 
 export async function assembleContext(database: Database, conversationId: string, leafId: string, hooks: ContextHooks = {}, opts: ContextOptions = {}): Promise<AssembledContext> {
@@ -161,11 +190,19 @@ export async function assembleContext(database: Database, conversationId: string
   if (memories.trim()) sections.push(pt(locale, "prompt.agent.context.relevantMemories", { memories: memories.trim() }));
 
   if (cutAt > 0 && conv?.summary?.trim()) {
-    const summary = pt(locale, "prompt.agent.context.summaryOfTheEarlierConversation", { summary: conv.summary.trim() });
+    let summary = pt(locale, "prompt.agent.context.summaryOfTheEarlierConversation", { summary: conv.summary.trim() });
+    // Codex-style: the summarized part's user messages stay verbatim (newest first, up to keepUserTokens).
+    const kept = keptUserMessages(fullBranch.slice(0, cutAt), opts.keepUserTokens ?? 0, pinned ? fullBranch.findIndex((m) => m.id === branch[0]?.id) : -1);
+    if (kept) summary += `\n\n${pt(AGENT_RULES_LOCALE, "prompt.agent.context.keptUserMessages", { messages: kept })}`;
     // in-turn note: English in every locale (AGENT_RULES_LOCALE), like the other agent rules
     sections.push(pinned ? `${summary}\n\n${pt(AGENT_RULES_LOCALE, "prompt.agent.context.inTurnSummaryNote")}` : summary);
   }
   for (const sec of opts.planning ?? []) if (sec.trim()) sections.push(sec);
 
-  return { system: sections.join("\n\n"), messages: history, projectId, compactedMessages: cutAt, elidedMessages: elidedUntil };
+  let tailTokens: number | undefined;
+  if (opts.tailAfterId) {
+    const at = branch.findIndex((m) => m.id === opts.tailAfterId);
+    if (at >= 0) tailTokens = branch.slice(at + 1).filter((r) => r.role !== "system" || (isRunNotice(r) && !isRunSummary(r))).reduce((n, m) => n + messageTokens(m), 0);
+  }
+  return { system: sections.join("\n\n"), messages: history, projectId, compactedMessages: cutAt, elidedMessages: elidedUntil, ...(tailTokens !== undefined ? { tailTokens } : {}) };
 }
