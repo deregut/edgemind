@@ -23,6 +23,7 @@ export interface RunOptions {
   reasoning?: { effort?: "minimal" | "low" | "medium" | "high"; budgetTokens?: number };
   maxTokens?: number;
   temperature?: number;
+  topP?: number;
 }
 
 export interface Checkpoint {

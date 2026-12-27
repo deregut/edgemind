@@ -13,7 +13,7 @@
  * error result), and each model step / tool batch is its own message row chained by parent_id.
  */
 import { and, eq, ne, sql } from "drizzle-orm";
-import type { AgentEvent, ChatRequest, PendingApprovalDTO, PermissionMode, RunStatus } from "../../../shared/src/index";
+import type { AgentEvent, ChatRequest, PendingApprovalDTO, PermissionMode, ProjectGeneration, RunStatus } from "../../../shared/src/index";
 import { TERMINAL_RUN_STATUSES } from "../../../shared/src/index";
 import type { Database } from "../db/client";
 import { auditLogs, projects, runSteps, toolApprovals } from "../db/schema";
@@ -36,6 +36,7 @@ import {
   planChangesResult, planGateError, planningSections, recordBatch, resolveRunGuards, runCheckText, runSummaryText, seenPaths, type RunCheck,
 } from "./guards";
 import { openTodos, readTodos, todoWrites } from "../tools/misc";
+import { resolveRunOptions, storedGeneration } from "../lib/generation";
 import { DEFAULT_LOCALE, AGENT_RULES_LOCALE, LocalizedError, SOURCE_LOCALE, deploymentLocale, errorText, lmsg, localizeKnown, pt, type Locale } from "../i18n";
 
 export interface AgentEnv {
@@ -340,9 +341,12 @@ async function segmentBody(
   if (env.llmRetry) model.cfg.retry = env.llmRetry;
   const maxChars = env.maxToolResultChars ?? 50_000;
   let enabledTools: string[] | null = null;
+  /** The project's generation parameters (read once per segment); message options override them field by field. */
+  let projectGeneration: ProjectGeneration | null = null;
   if (projectId) {
-    const [p] = await db.db.select({ t: projects.enabledTools }).from(projects).where(eq(projects.id, projectId)).limit(1);
+    const [p] = await db.db.select({ t: projects.enabledTools, g: projects.generation }).from(projects).where(eq(projects.id, projectId)).limit(1);
     enabledTools = Array.isArray(p?.t) ? p.t : null;
+    projectGeneration = storedGeneration(p?.g);
   }
   const hasAgents = registry.list().some((t) => t.needsAgents)
     ? !!(await db.query<{ ok: boolean }>(`SELECT EXISTS (SELECT 1 FROM agents WHERE enabled) AS ok`).catch(() => [{ ok: false }]))[0]?.ok
@@ -803,14 +807,17 @@ async function segmentBody(
       }
     }
     if (env.storage) ctx.messages = await resolveFileParts(env.storage, ctx.messages, fileCache, locale);
+    // Generation options: message options → project parameters → nothing (an unset field is never sent).
+    const gen = resolveRunOptions(cp.options, projectGeneration);
     const req: ChatRequest = {
       model: model.model,
       system: ctx.system,
       messages: ctx.messages,
       tools,
-      ...(cp.options?.maxTokens ? { maxTokens: cp.options.maxTokens } : {}),
-      ...(cp.options?.temperature !== undefined ? { temperature: cp.options.temperature } : {}),
-      ...(cp.options?.reasoning ? { reasoning: cp.options.reasoning } : {}),
+      ...(gen.maxTokens ? { maxTokens: gen.maxTokens } : {}),
+      ...(gen.temperature !== undefined ? { temperature: gen.temperature } : {}),
+      ...(gen.topP !== undefined ? { topP: gen.topP } : {}),
+      ...(gen.reasoning ? { reasoning: gen.reasoning } : {}),
     };
     const b = new AssistantBuilder();
     // Background mode has no SSE consumer: publish the step's text as it is generated so polling pages show it live.

@@ -84,6 +84,7 @@ function parseOptions(v: any): RunOptions | undefined {
   }
   if (Number.isInteger(v.maxTokens) && v.maxTokens > 0 && v.maxTokens <= 1_000_000) o.maxTokens = v.maxTokens;
   if (typeof v.temperature === "number" && v.temperature >= 0 && v.temperature <= 2) o.temperature = v.temperature;
+  if (typeof v.topP === "number" && v.topP >= 0 && v.topP <= 1) o.topP = v.topP;
   return o;
 }
 

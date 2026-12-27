@@ -28,6 +28,7 @@ import { loadBranch } from "../agent/context";
 import { collect, resolveModel, streamChat, usableModelId } from "../llm";
 import { resultToString } from "../llm/types";
 import { fileStore } from "./files";
+import { parseGeneration, storedGeneration } from "../lib/generation";
 import { DEFAULT_LOCALE, lmsg, localizeStatic, requestLocale, storedTitle, t, tr, tz, type Locale, pt, TOOL_DEF_LOCALE } from "../i18n";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -60,6 +61,7 @@ const projDTO = (r: ProjRow, conversationCount?: number): ProjectDTO => ({
   enabledSkills: r.enabledSkills ?? null,
   enabledMcpServers: r.enabledMcpServers ?? null,
   taskPlanning: isTaskPlanning(r.taskPlanning) ? r.taskPlanning : null,
+  generation: storedGeneration(r.generation),
   archived: r.archived,
   createdAt: r.createdAt.toISOString(),
   updatedAt: r.updatedAt.toISOString(),
@@ -344,6 +346,7 @@ export function mountWorkspace(app: Hono<HonoEnv>, deps: AppDeps) {
       if (body.taskPlanning !== null && !isTaskPlanning(body.taskPlanning)) throw new BadInput(lmsg("workspace.unknownTaskPlanningMode"));
       out.taskPlanning = body.taskPlanning;
     }
+    if (body.generation !== undefined) out.generation = parseGeneration(body.generation);
     if (body.archived !== undefined) out.archived = !!body.archived;
     return out;
   }

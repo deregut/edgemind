@@ -259,5 +259,12 @@ export const MIGRATIONS: { tag: string; hash: string; statements: string[] }[] =
   "statements": [
    "ALTER TABLE \"projects\" ADD COLUMN \"task_planning\" text;"
   ]
+ },
+ {
+  "tag": "0017_project_generation",
+  "hash": "7672833d852a2312f5c6173eccc3cf822703b6e48842fc2415993c39191683e4",
+  "statements": [
+   "ALTER TABLE \"projects\" ADD COLUMN \"generation\" jsonb;"
+  ]
  }
 ];

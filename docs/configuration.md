@@ -199,6 +199,8 @@ Jina Reranker、Cohere Rerank、Voyage Rerank。Rerank 不是全域開關，而�
 | Token 上限（輸入＋輸出） | 2,000,000 |
 | 花費上限（USD） | 不限（需要先設定模型價格） |
 
+Token 上限是**整個執行**累計的輸入＋輸出 tokens，和專案「模型參數」裡的「單次回覆輸出上限」（每次模型呼叫送給供應商的 `max_tokens`）不同，對照見「10. 專案 → 模型參數」。
+
 任一上限達到時，執行會停下，聊天頁顯示達到的是哪一個上限，並提供「繼續執行」：同一個任務接著做，每按一次就再給一輪同樣的額度（步數、Token、花費都從繼續時重新計算）。只有對話中最新的一輪可以繼續；之後已經送出新訊息的話，請改用新訊息接續。「每次執行的步數上限」停下的任務也一樣可以繼續。步數上限留空時，全部權限模式沿用「每次執行的步數上限」。
 
 ### 模型價格
@@ -370,6 +372,37 @@ OAuth 2.1：
 | 預設模型 | 覆蓋全域預設模型 |
 | 權限模式 | 覆蓋全域權限模式 |
 | 啟用的工具 | 不設定時全部可用；勾選後只提供勾選的工具（含 MCP 工具） |
+| 模型參數（0.4.0） | 見下方「模型參數」 |
+
+### 模型參數（0.4.0）
+
+每個專案有**一組**模型參數，套用到這個專案所有對話的每一次執行（專案的任務固定，所以參數跟著專案走，例如程式碼專案用低溫度、寫作專案用較高溫度）。**沒有**「每個模型的預設參數」。設定在 **專案頁 → 設定 →「模型參數」** 卡片，存在 `projects.generation`（jsonb，`null` = 全部用供應商預設；migration `0017_project_generation`）。
+
+| 欄位 | API 名稱 | 範圍 | 送給供應商的欄位 |
+|---|---|---|---|
+| 溫度 | `temperature` | 0–2（程式碼建議 0–0.3，寫作建議 0.7–1.0） | OpenAI／相容：`temperature`；Anthropic：`temperature`；Gemini：`generationConfig.temperature` |
+| top_p | `topP` | 0–1 | `top_p`；Gemini：`generationConfig.topP` |
+| 單次回覆輸出上限 | `maxTokens` | 1–1,000,000 的整數 | OpenAI Chat：`max_completion_tokens`（api.openai.com）／`max_tokens`（相容服務）；Responses：`max_output_tokens`；Anthropic：`max_tokens`；Gemini：`maxOutputTokens` |
+| 思考強度 | `reasoningEffort` | `minimal`／`low`／`medium`／`high` | OpenAI Chat：`reasoning_effort`；Responses：`reasoning.effort`；Anthropic／Gemini：換算成思考預算 |
+| 思考預算 | `reasoningBudgetTokens` | 1–1,000,000 的整數 | Anthropic：`thinking.budget_tokens`（至少 1024）；Gemini：`thinkingConfig.thinkingBudget`；OpenAI 不使用 |
+
+- **留空＝不送**：每個欄位都可以留空（介面顯示「供應商預設」），留空的欄位完全不會出現在送給供應商的請求裡。很多推理模型（OpenAI o 系列／GPT-5、開啟思考的 Claude 或 Gemini）會忽略或拒絕 `temperature`／`top_p`，用這類模型的專案請把它們留空。Anthropic 開啟思考時本來就不送 `temperature`／`top_p`。Anthropic API 規定一定要有 `max_tokens`，留空時沿用介面卡的預設（8192；開啟思考時至少為預算＋4096）。
+- **思考強度與思考預算只對標記為推理模型的模型生效**（模型的 `reasoning` 能力），其他模型會略過。對推理模型設定思考預算（或強度）就會開啟思考。
+- **優先順序（逐欄）**：這則訊息的選項（聊天輸入框的思考強度，或 `POST /api/chat` 的 `options`：`temperature`、`topP`、`maxTokens`、`reasoning.effort`、`reasoning.budgetTokens`）→ 專案的模型參數 → 都沒有就不送。例如專案設溫度 0.2、思考強度高，這則訊息選「思考：低」時送出溫度 0.2、思考強度低。聊天輸入框在專案對話中預設是「思考：專案設定」（不送任何值，套用專案的設定）；另選的值只覆寫那一則訊息。
+- **API**：`POST /api/projects`、`PATCH /api/projects/:id` 的 `generation` 欄位，例如 `{ "generation": { "temperature": 0.2, "maxTokens": 4096 } }`。`PATCH` 會**整組取代**；`null` 或每個欄位都是空值（`null`／`""`）時清除。超出範圍的值回 400 與說明（依請求語言），不會默默略過；`ProjectDTO.generation` 回傳目前的設定。`POST /api/chat` 的 `options` 維持原本的寬鬆處理（不合法的值略過），新增 `topP`（0–1）。
+- **套用範圍**：專案對話的主要 Agent 執行（互動聊天、背景模式、排程、Agent API／A2A 在專案對話中的執行）每一個模型步驟都套用；參數在每個執行分段開始時讀取，所以執行中修改會從下一段開始生效。不在專案中的對話完全不變（只送訊息本身的選項）。
+- **不套用**：對話命名、壓縮摘要、記憶萃取等輔助呼叫維持原本的固定設定；子代理（`subagent`）也維持原本的行為（不帶任何生成參數），不繼承專案參數；`agent_delegate` 交出的主控臺 Agent 依它們自己的設定執行。
+
+#### 「單次回覆輸出上限」與「Token 上限（輸入＋輸出）」不一樣
+
+| | 專案 → 模型參數 → **單次回覆輸出上限** | 設定 → Agent 與權限 →「全部權限」模式上限 → **Token 上限（輸入＋輸出）** |
+|---|---|---|
+| 範圍 | 每一次模型呼叫（一則回覆） | 整個執行（所有步驟累計） |
+| 計算 | 只算這次回覆的輸出 tokens | 輸入＋輸出 tokens 累計 |
+| 作用 | 以 `max_tokens` 送給供應商，回覆寫到上限就被截斷（`finish: length`），執行照常繼續 | EdgeMind 自己檢查，達到時**停止執行**，顯示上限並可「繼續執行」 |
+| 適用 | 這個專案的所有對話 | 只在「全部權限」模式 |
+
+兩者互不影響：專案的單次回覆輸出上限不會改變執行層級的 Token 上限的計算或停止時機，誰先達到就由誰作用（全域的 Token 上限先達到時，執行照樣停止）。
 
 另外有 **檔案**（專案檔案空間，版本與還原）、**知識庫**、**Skills**、**MCP**、**記憶** 分頁。`file_*`、`image_generate`、`code_run` 寫回檔案等功能只在專案中的對話可用。
 

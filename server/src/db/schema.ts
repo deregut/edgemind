@@ -12,7 +12,7 @@
  *  - A kb_collection is bound to one embedding provider/model/dim; changing it triggers a re-index.
  */
 import { sql } from "drizzle-orm";
-import type { Part } from "../../../shared/src/index";
+import type { Part, ProjectGeneration } from "../../../shared/src/index";
 import {
   pgTable, text, integer, boolean, timestamp, jsonb, uuid, bigint, index, uniqueIndex, customType, real,
 } from "drizzle-orm/pg-core";
@@ -122,6 +122,8 @@ export const projects = pgTable("projects", {
   enabledTools: jsonb("enabled_tools").$type<string[]>(),
   /** Task planning override (off | auto | always); null = the global setting `task_planning`. */
   taskPlanning: text("task_planning"),
+  /** Model generation parameters (temperature, topP, maxTokens, reasoningEffort, reasoningBudgetTokens); null = provider defaults. */
+  generation: jsonb("generation").$type<ProjectGeneration>(),
   archived: boolean("archived").notNull().default(false),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
