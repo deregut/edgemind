@@ -75,7 +75,7 @@ EdgeMind is a **single-user, self-hosted, serverless** AI agent workspace that f
 ### Memory and context
 
 - Three memory scopes: global / project / conversation; top-K semantic recall every turn; after a conversation an auxiliary model extracts memories (obvious secrets are filtered out).
-- Long conversations are summarized automatically once they pass a share of the context window, or on demand.
+- Long conversations are compacted automatically once they pass a share of the working context (the model's context window, capped at 200,000 tokens by default): older tool outputs are replaced by short notes first, then earlier parts are summarized. This also works between the steps of one long task, with the task's request kept verbatim. You can also compact on demand.
 
 ### Skills
 

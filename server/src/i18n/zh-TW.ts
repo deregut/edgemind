@@ -373,6 +373,7 @@ const zhTW = {
   "memory.embeddingmodelidIsMalformed": "embeddingModelId 格式錯誤",
   "memory.enterTheMemoryContent": "請輸入記憶內容",
   "memory.helperModelNotFound": "找不到輔助模型",
+  "memory.maxContextTokensInvalid": "compaction.maxContextTokens 必須是 {min} 到 {max} 之間的數字，或留空表示不設上限",
   "memory.memoriesAreLimitedTo4000": "記憶內容上限 4000 字",
   "memory.memoriesMustBe14000": "記憶內容需為 1–4000 字",
   "memory.needsIdsOrAllTrue": "需要 ids 或 all: true",

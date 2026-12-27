@@ -22,11 +22,11 @@ import { recordLlmUsage, spendStatus } from "../usage";
 import { AssistantBuilder, localizeLlmError, resolveModel, streamChat, type Fetch, type ResolvedModel, type RetryOptions } from "../llm";
 import { assembleContext, type ContextHooks } from "./context";
 import { buildMcpTools, mcpRisks } from "../mcp/service";
-import { estimateTokens, getMemorySettings, helperModel, maybeCompact, memoryRecaller, messageTokens } from "../memory";
+import { compactionBudget, estimateTokens, getMemorySettings, helperModel, maybeCompact, memoryRecaller, messageTokens } from "../memory";
 import { evaluate, loadGrants, loadPolicies, resolveMode, type Policy } from "./permissions";
 import {
-  appendStep, claimRun, getRun, heartbeat, insertMessage, lastStepSeq, runUsage, saveRun, setPartial, toMessageDTO, transition, STALE_LEASE_MS,
-  type Checkpoint, type FileSyncState, type PendingTools, type RunRow,
+  appendStep, claimRun, getRun, heartbeat, insertMessage, lastStepSeq, lastStepTokens, runUsage, saveRun, setPartial, toMessageDTO, transition,
+  STALE_LEASE_MS, type Checkpoint, type FileSyncState, type PendingTools, type RunRow,
 } from "./store";
 import { ToolDeferred, type FileSyncEffect, type Tool, type ToolContext, type ToolRegistry } from "./tools";
 import { resolveFilePart, type FileStore } from "../storage/files";
@@ -264,7 +264,7 @@ export async function runSegment(env: AgentEnv, runId: string, opts: SegmentOpti
     }
     if (TERMINAL_RUN_STATUSES.includes(cur.status as RunStatus)) {
       const ccp = cur.checkpoint as Checkpoint | null;
-      emit({ type: "done", status: cur.status as RunStatus, reason: ccp?.finishReason, ...(ccp?.capLimit !== undefined ? { limit: ccp.capLimit } : {}) });
+      emit({ type: "done", status: cur.status as RunStatus, reason: ccp?.finishReason, ...(ccp?.capLimit !== undefined ? { limit: ccp.capLimit } : {}), ...(ccp?.capStepTokens ? { stepTokens: ccp.capStepTokens } : {}) });
       return { status: cur.status as RunStatus };
     }
     emit({ type: "error", error: { message: pt(locale, "prompt.agent.loop.thisRunIsInProgress"), code: "busy", retryable: true } });
@@ -394,8 +394,9 @@ async function segmentBody(
     cp.capLimit = limit;
     await setPartial(db, runId, null).catch(() => {}); // no run is generating any more: stale live text must not linger
     await saveRun(db, runId, { status, finishedAt: new Date(), checkpoint: cp, error: error ?? null, stepCount });
-    await appendStep(db, runId, "done", { status, reason, error, ...(limit !== undefined ? { limit } : {}) });
-    emit({ type: "done", status, reason, ...(limit !== undefined ? { limit } : {}) });
+    const stepTokens = limit !== undefined && cp.capStepTokens ? { stepTokens: cp.capStepTokens } : {};
+    await appendStep(db, runId, "done", { status, reason, error, ...(limit !== undefined ? { limit } : {}), ...stepTokens });
+    emit({ type: "done", status, reason, ...(limit !== undefined ? { limit } : {}), ...stepTokens });
     if (status === "completed") {
       try {
         env.onCompleted?.(runId);
@@ -763,7 +764,12 @@ async function segmentBody(
     }
     if (fullCaps && (fullCaps.maxTokens || fullCaps.maxCostUsd)) {
       const u = await runUsage(db, runId);
-      if (fullCaps.maxTokens && u.tokens - capBase.tokens >= fullCaps.maxTokens) return finalize("completed", "full_mode_token_cap", undefined, fullCaps.maxTokens);
+      if (fullCaps.maxTokens && u.tokens - capBase.tokens >= fullCaps.maxTokens) {
+        // Sanity note: one step alone used the whole allowance (a huge working context) — 繼續執行 would stop again at once.
+        const last = await lastStepTokens(db, runId).catch(() => 0);
+        if (last >= fullCaps.maxTokens) cp.capStepTokens = last;
+        return finalize("completed", "full_mode_token_cap", undefined, fullCaps.maxTokens);
+      }
       if (fullCaps.maxCostUsd && u.costUsd - capBase.costUsd >= fullCaps.maxCostUsd) return finalize("completed", "full_mode_cost_cap", undefined, fullCaps.maxCostUsd);
     }
 
@@ -786,18 +792,19 @@ async function segmentBody(
     const planning = planningSections(guardCfg, todoUsable ? await conversationTodos(db, conversationId) : [], cp.guards ?? {}, todoUsable);
     let ctx = await assembleContext(db, conversationId, cp.leafId, hooks, { httpUnavailable, locale, storage: env.storage, projectFileSync: fileSyncSetting, planning });
     const tools = registry.defs((t) => toolAvailable(t) && (mode === "plan" ? t.risk === "read" : true), locale);
-    // Compaction (M10): summarize older turns when the prompt nears the model's context window.
+    // Compaction (M10): when the prompt nears the working context (the model's window capped by maxContextTokens),
+    // elide old tool outputs and, if that is not enough, summarize the older part — also inside one long task.
     {
       const fixed = estimateTokens(ctx.system) + estimateTokens(JSON.stringify(tools));
       const est = fixed + ctx.messages.reduce((n, m) => n + messageTokens(m), 0);
       const slack = Math.max(0, lastInputTokens - est); // provider-reported size beats the estimate
-      const window = model.contextLength ?? memSettings.compaction.defaultContextTokens;
-      if (memSettings.compaction.enabled && est + slack > window * memSettings.compaction.threshold) {
+      const { budget } = compactionBudget(model, memSettings);
+      if (memSettings.compaction.enabled && est + slack > budget) {
         try {
           const helper = memSettings.helperModelId ? await helperModel(db, env.encKey, env.fetch, null) : null;
           const r = await maybeCompact(db, conversationId, cp.leafId, model, { systemTokens: fixed + slack, signal: workSignal, helper, locale });
           if (r.compacted) {
-            await appendStep(db, runId, "compacted", { summarizedMessages: r.summarizedMessages });
+            await appendStep(db, runId, "compacted", { ...(r.summarizedMessages ? { summarizedMessages: r.summarizedMessages } : {}), ...(r.elidedMessages ? { elidedMessages: r.elidedMessages } : {}) });
             ctx = await assembleContext(db, conversationId, cp.leafId, hooks, { httpUnavailable, locale, storage: env.storage, projectFileSync: fileSyncSetting, planning });
           }
         } catch (e) {

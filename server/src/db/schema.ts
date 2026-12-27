@@ -142,6 +142,12 @@ export const conversations = pgTable("conversations", {
   /** Last message (inclusive) covered by `summary`; only applies while that message is on the active branch. */
   summaryUpTo: uuid("summary_up_to"),
   summaryUpdatedAt: timestamp("summary_updated_at", { withTimezone: true }),
+  /**
+   * In-turn compaction, stage 1: tool results (and very long tool-call arguments) of the branch up to this message
+   * (inclusive) are sent to the model as short stubs. Stored messages are never changed; only applies while the
+   * message is on the active branch.
+   */
+  elidedUpTo: uuid("elided_up_to"),
   /** The leaf message of the active branch. */
   activeLeafId: uuid("active_leaf_id"),
   /** The model's own task list (todo tool). */

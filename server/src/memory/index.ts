@@ -4,18 +4,25 @@
  *    similarity floor, keyword fallback), cached per segment so a multi-step run embeds the query once.
  *  - Auto extraction: after a run completes, a helper model reads the last exchange plus related existing
  *    memories and returns JSON ops (add / update / none); source = "auto".
- *  - Compaction: when the prompt nears the context window, older turns of the active branch are summarized
- *    into conversations.summary (summaryUpTo = last covered message); assembleContext then sends the summary
- *    instead of those turns. The cut always lands before a user message so tool calls stay paired.
+ *  - Compaction: when the prompt nears the working context (the model's window, capped by maxContextTokens), it is
+ *    shrunk in two stages, which also work inside one long agent task (one user message, many tool steps):
+ *      1. elision: tool results (and very long tool-call arguments) older than the recent kept window are sent as short
+ *         English stubs (conversations.elidedUpTo marks how far; stored messages are never changed);
+ *      2. summary: if still over budget, the older part of the branch is summarized into conversations.summary
+ *         (summaryUpTo = last covered message) and assembleContext sends the summary instead. The cut lands before a
+ *         user message or at a step boundary (before an assistant message that follows a complete tool-results
+ *         group), so every tool call keeps its result; an in-turn cut keeps the turn's user request verbatim (pinned).
  */
 import { recordLlmUsage, spendStatus } from "../usage";
+import { BadInput } from "../lib/errors";
 import { eq } from "drizzle-orm";
-import { DEFAULT_MEMORY_SETTINGS, type MemorySettingsDTO, type Message, type Part } from "../../../shared/src/index";
+import { DEFAULT_MEMORY_SETTINGS, type MemorySettingsDTO } from "../../../shared/src/index";
 import type { Database } from "../db/client";
 import { conversations, memories, runs } from "../db/schema";
 import { getSetting } from "../lib/settings";
 import { collect, resolveModel, streamChat, type ResolvedModel } from "../llm";
 import { loadBranch, type MessageRow } from "../agent/context";
+import { elideMessage, elidedIndex, elisionCut, isElidablePart, messageTokens } from "./elide";
 import { embedFields, searchMemories, type MemorySearchCtx } from "../tools/memory";
 import { LocalizedError, deploymentLocale, lmsg, pt, type Locale } from "../i18n";
 
@@ -47,8 +54,36 @@ export function normalizeMemorySettings(body: any): Partial<MemorySettingsDTO> {
     threshold: num(c.threshold, 0.3, 0.95, D.compaction.threshold),
     defaultContextTokens: Math.round(num(c.defaultContextTokens, 4000, 10_000_000, D.compaction.defaultContextTokens)),
     keepRecentRatio: num(c.keepRecentRatio, 0.05, 0.6, D.compaction.keepRecentRatio),
+    maxContextTokens: normalizeMaxContextTokens(c.maxContextTokens),
   };
   return out;
+}
+
+/** Bounds of compaction.maxContextTokens (the optional absolute cap on the working context). */
+export const MAX_CONTEXT_TOKENS_MIN = 8_000;
+export const MAX_CONTEXT_TOKENS_MAX = 10_000_000;
+
+/**
+ * compaction.maxContextTokens: absent → the default (200,000); null / "" / 0 → no cap (only the ratio of the model's
+ * window); a number → clamped to [8,000, 10,000,000]. Anything else (a non-numeric string, an object…) is invalid.
+ */
+export function normalizeMaxContextTokens(v: unknown): number | null {
+  if (v === undefined) return DEFAULT_MEMORY_SETTINGS.compaction.maxContextTokens;
+  if (v === null || v === "" || v === 0) return null;
+  const n = typeof v === "string" && /^\s*\d+\s*$/.test(v) ? Number(v) : v;
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) throw new BadInput(lmsg("memory.maxContextTokensInvalid", { min: MAX_CONTEXT_TOKENS_MIN, max: MAX_CONTEXT_TOKENS_MAX }));
+  return Math.round(Math.min(MAX_CONTEXT_TOKENS_MAX, Math.max(MAX_CONTEXT_TOKENS_MIN, n)));
+}
+
+/**
+ * Working-context budget for a model: `window` = its context length (or the default) capped by maxContextTokens;
+ * compaction starts above `budget` (threshold × window) and keeps about `keep` (keepRecentRatio × window) verbatim.
+ */
+export function compactionBudget(model: { contextLength?: number | null }, s: MemorySettingsDTO): { window: number; budget: number; keep: number } {
+  const modelWindow = model.contextLength || s.compaction.defaultContextTokens;
+  const cap = s.compaction.maxContextTokens;
+  const window = cap ? Math.min(modelWindow, cap) : modelWindow;
+  return { window, budget: Math.floor(window * s.compaction.threshold), keep: Math.floor(window * s.compaction.keepRecentRatio) };
 }
 
 // ---------------- auto recall ----------------
@@ -80,32 +115,7 @@ export function memoryRecaller(ctx: Omit<MemorySearchCtx, "conversationId" | "pr
 
 // ---------------- token estimate & compaction ----------------
 
-/** Rough token estimate: CJK ≈ 1 token/char, other text ≈ 1 token/4 chars, images ≈ 1000. */
-export function estimateTokens(text: string): number {
-  let cjk = 0;
-  for (const ch of text) if (/[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(ch)) cjk++;
-  return Math.ceil(cjk + (text.length - cjk) / 4);
-}
-
-export function partTokens(p: Part): number {
-  switch (p.type) {
-    case "text":
-    case "reasoning":
-      return estimateTokens(p.text ?? "");
-    case "tool_call":
-      return estimateTokens(JSON.stringify(p.args ?? {})) + 10;
-    case "tool_result":
-      return estimateTokens(typeof p.result === "string" ? p.result : JSON.stringify(p.result ?? "")) + 10;
-    case "image":
-      return 1000;
-    case "file":
-      return 2000;
-    default:
-      return 50;
-  }
-}
-
-export const messageTokens = (m: Pick<Message, "parts">) => m.parts.reduce((n, p) => n + partTokens(p), 4);
+export { ELIDE_MIN_ARG_CHARS, ELIDE_MIN_RESULT_CHARS, elideMessage, elidePart, elidedIndex, elisionCut, estimateTokens, isElidablePart, messageTokens, partTokens } from "./elide";
 
 function renderForSummary(rows: MessageRow[], maxChars: number, locale?: Locale): string {
   const lines: string[] = [];
@@ -125,27 +135,52 @@ function renderForSummary(rows: MessageRow[], maxChars: number, locale?: Locale)
   return out;
 }
 
+// ---------------- stage 2: summary ----------------
+
+/** The last user message before branch index `i` (the request an in-turn cut at `i` keeps verbatim), or -1. */
+export function pinnedUserIndex(branch: Pick<MessageRow, "role">[], i: number): number {
+  for (let j = Math.min(i, branch.length) - 1; j >= 0; j--) if (branch[j].role === "user") return j;
+  return -1;
+}
+
 /**
- * Decide whether the active branch needs compaction and where to cut. Returns the index (exclusive) of the
- * branch prefix to summarize, always just before a user message, or null.
+ * Whether the kept part may start at branch index `i`: before a user message (a turn boundary), or at a step boundary —
+ * before an assistant message that follows a complete step (its tool results / a run notice), with a user request
+ * before it to pin. Never right after the user message (that would summarize only the request, which stays anyway).
  */
-export function compactionCut(branch: MessageRow[], coveredUntil: number, budgetTokens: number, keepTokens: number, systemTokens: number): number | null {
-  const sizes = branch.map((m) => messageTokens(m));
+export function isCutBoundary(branch: Pick<MessageRow, "role">[], i: number): boolean {
+  if (i <= 0 || i >= branch.length) return false;
+  if (branch[i].role === "user") return true;
+  return branch[i].role === "assistant" && branch[i - 1].role !== "user" && pinnedUserIndex(branch, i) >= 0;
+}
+
+/**
+ * Decide whether the active branch needs compaction and where to cut. Returns the index (exclusive) of the branch
+ * prefix to summarize, always at a cut boundary (isCutBoundary), or null. Sizes count the prefix up to `elidedUntil`
+ * as elided and, for an in-turn cut, the pinned user request. When even the latest step exceeds `keepTokens`, the cut
+ * keeps just that step: a single long task never stays unbounded.
+ */
+export function compactionCut(
+  branch: MessageRow[], coveredUntil: number, budgetTokens: number, keepTokens: number, systemTokens: number, opts: { elidedUntil?: number } = {},
+): number | null {
+  const elidedUntil = opts.elidedUntil ?? 0;
+  const sizes = branch.map((m, i) => messageTokens(i < elidedUntil ? elideMessage(m) : m));
   const live = sizes.slice(coveredUntil).reduce((a, b) => a + b, 0) + systemTokens;
   if (live <= budgetTokens) return null;
-  // keep the longest recent suffix that starts at a user message and fits in keepTokens
+  // keep the longest recent suffix that starts at a cut boundary and fits in keepTokens
   let kept = 0;
   let cut = -1;
+  let latest = -1;
   for (let i = branch.length - 1; i > coveredUntil; i--) {
     kept += sizes[i];
-    if (kept > keepTokens) break;
-    if (branch[i].role === "user") cut = i;
+    if (!isCutBoundary(branch, i)) continue;
+    if (latest < 0) latest = i;
+    const pin = branch[i].role === "user" ? 0 : sizes[pinnedUserIndex(branch, i)];
+    if (kept + pin <= keepTokens) cut = i;
+    else if (kept > keepTokens) break;
   }
-  if (cut < 0) {
-    // even the latest turn exceeds keepTokens: keep just that turn
-    const lastUser = branch.map((m) => m.role).lastIndexOf("user");
-    return lastUser > coveredUntil ? lastUser : null;
-  }
+  // even the latest step exceeds keepTokens: keep just that step (null when there is no boundary to cut at)
+  if (cut < 0) return latest > coveredUntil ? latest : null;
   return cut;
 }
 
@@ -184,12 +219,16 @@ export function coveredIndex(branch: MessageRow[], summaryUpTo: string | null): 
 
 export interface CompactResult {
   compacted: boolean;
+  /** Messages summarized (stage 2). */
   summarizedMessages?: number;
+  /** Messages whose tool outputs were newly elided (stage 1). */
+  elidedMessages?: number;
 }
 
 /**
- * Compact the conversation's active branch if needed (or always when `force`).
- * `contextTokens` = model window; `systemTokens` = rest of the prompt (system + tools).
+ * Compact the conversation's active branch if needed (or always when `force`, which summarizes).
+ * Stage 1 elides old tool outputs; stage 2 summarizes when that is not enough (see the header comment).
+ * `systemTokens` = rest of the prompt (system + tools).
  */
 export async function maybeCompact(
   database: Database, conversationId: string, leafId: string, model: ResolvedModel, opts: { force?: boolean; systemTokens?: number; signal?: AbortSignal; helper?: ResolvedModel | null; locale?: Locale } = {},
@@ -200,15 +239,35 @@ export async function maybeCompact(
   if (!conv) return { compacted: false };
   const branch = await loadBranch(database, conversationId, leafId);
   const covered = coveredIndex(branch, conv.summaryUpTo);
-  const window = model.contextLength ?? s.compaction.defaultContextTokens;
-  const budget = opts.force ? 0 : Math.floor(window * s.compaction.threshold);
-  const keep = Math.floor(window * s.compaction.keepRecentRatio);
-  const cut = compactionCut(branch, covered, budget, keep, opts.systemTokens ?? 0);
-  if (cut === null || cut <= covered) return { compacted: false };
+  let elided = elidedIndex(branch, conv.elidedUpTo);
+  const { budget: ratioBudget, keep: ratioKeep } = compactionBudget(model, s);
+  const budget = opts.force ? 0 : ratioBudget;
+  const systemTokens = opts.systemTokens ?? 0;
+  // keepTokens counts messages only; keep at most half of what the budget leaves after the fixed prompt (system + tool
+  // schemas), so a compaction always leaves room to grow instead of compacting again on the very next step.
+  const keep = opts.force ? ratioKeep : Math.min(ratioKeep, Math.max(0, Math.floor((budget - systemTokens) / 2)));
+  let elidedMessages = 0;
+
+  // stage 1: elide tool outputs older than the kept window
+  if (!opts.force) {
+    const e = elisionCut(branch, covered, elided, keep);
+    if (e !== null) {
+      const from = Math.max(covered, elided);
+      elidedMessages = branch.slice(from, e).filter((m) => m.parts.some(isElidablePart)).length;
+      elided = e;
+      await database.db.update(conversations).set({ elidedUpTo: branch[e - 1].id }).where(eq(conversations.id, conversationId));
+      const live = branch.slice(covered).reduce((n, m, k) => n + messageTokens(covered + k < elided ? elideMessage(m) : m), 0) + systemTokens;
+      if (live <= budget) return { compacted: true, elidedMessages };
+    }
+  }
+
+  // stage 2: summarize the older part (turn or step boundary)
+  const cut = compactionCut(branch, covered, budget, keep, systemTokens, { elidedUntil: elided });
+  if (cut === null || cut <= covered) return elidedMessages ? { compacted: true, elidedMessages } : { compacted: false };
   const prev = covered > 0 ? conv.summary : null;
   const summary = await summarize(opts.helper ?? model, prev, branch.slice(covered, cut), opts.signal, opts.locale);
   await database.db.update(conversations).set({ summary, summaryUpTo: branch[cut - 1].id, summaryUpdatedAt: new Date() }).where(eq(conversations.id, conversationId));
-  return { compacted: true, summarizedMessages: cut - covered };
+  return { compacted: true, summarizedMessages: cut - covered, ...(elidedMessages ? { elidedMessages } : {}) };
 }
 
 export async function helperModel(database: Database, encKey: Uint8Array, fetchFn: Fetch | undefined, fallbackModelRowId: string | null): Promise<ResolvedModel | null> {

@@ -53,6 +53,11 @@ export interface Checkpoint {
   /** The limit a cap stop hit (steps, tokens or US$), shown next to 繼續執行. Cleared when the run continues. */
   capLimit?: number;
   /**
+   * Token cap stops only: the tokens of the last model step when that step alone used at least the whole allowance (the
+   * page then says so and suggests a smaller working context). Cleared when the run continues.
+   */
+  capStepTokens?: number;
+  /**
    * Project file-sync guard (loop.ts): `external` = tools that may have changed files outside the project since the
    * last project file write (non-empty = armed); `nudged` = the run already got its one sync notice (never repeated,
    * also across segments / resumes / 繼續執行).
@@ -87,6 +92,16 @@ export async function runUsage(database: Database, runId: string): Promise<{ tok
     [runId],
   );
   return { tokens: Number(rows[0]?.tokens ?? 0), costUsd: Number(rows[0]?.cost ?? 0) };
+}
+
+/** Input + output tokens of the run's latest model call (0 when none was recorded). */
+export async function lastStepTokens(database: Database, runId: string): Promise<number> {
+  const rows = await database.query<{ tokens: number }>(
+    `SELECT (coalesce(input_tokens,0) + coalesce(output_tokens,0))::float8 AS tokens
+       FROM usage_logs WHERE run_id = $1 AND kind = 'chat' ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [runId],
+  );
+  return Number(rows[0]?.tokens ?? 0);
 }
 
 /**

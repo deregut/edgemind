@@ -75,3 +75,19 @@ test("全部權限 mode runs up to the full-mode step cap, not the per-run step 
   await notice.getByRole("button", { name: "繼續執行" }).click();
   await expect(page.getByText("步數測試完成。")).toBeVisible();
 });
+
+test("a token cap hit by one step alone says so and suggests lowering the working context", async ({ page }) => {
+  // every mock step reports 15 tokens: a 10-token allowance is used up by the first step on its own
+  await api(page, "/permissions/mode", "PUT", { scope: "global", mode: "full" });
+  await api(page, "/settings/agent", "PUT", { maxSteps: 25, fullModeCaps: { maxSteps: 50, maxTokens: 10, maxCostUsd: null } });
+  await page.goto("/");
+  await send(page, `步數測試 tokens ${Date.now()}`);
+  const notice = page.getByTestId("cap-stop");
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText("已達全部權限模式的 tokens 上限（10 tokens）");
+  await expect(notice).toContainText("上一個步驟單獨就用了 15 tokens");
+  await expect(notice).toContainText("設定 → 記憶");
+  // still there after a reload
+  await page.reload();
+  await expect(page.getByTestId("cap-stop")).toContainText("上一個步驟單獨就用了 15 tokens");
+});

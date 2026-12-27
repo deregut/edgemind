@@ -112,7 +112,7 @@ function MemorySettingsCard() {
         <div className="space-y-3 rounded-md border p-3">
           <label className="flex items-center gap-3 text-sm font-medium"><Switch checked={c.enabled} onCheckedChange={(v) => save({ ...s, compaction: { ...c, enabled: v } })} /> {t("memory.compactLongConversationsAutomatically")}</label>
           <p className="text-xs text-muted-foreground">{t("memory.whenThePromptPassesThe")}</p>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="space-y-1.5">
               <Label>{t("memory.triggerThresholdRatio")}</Label>
               <Input type="number" min={0.3} max={0.95} step={0.05} value={c.threshold} onChange={(e) => setS({ ...s, compaction: { ...c, threshold: Number(e.target.value) } })} onBlur={() => save(s)} />
@@ -125,7 +125,17 @@ function MemorySettingsCard() {
               <Label>{t("memory.defaultContextLengthTokens")}</Label>
               <Input type="number" min={4000} step={1000} value={c.defaultContextTokens} onChange={(e) => setS({ ...s, compaction: { ...c, defaultContextTokens: Number(e.target.value) } })} onBlur={() => save(s)} />
             </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="memory-max-context-tokens">{t("memory.maxContextTokens")}</Label>
+              <Input
+                id="memory-max-context-tokens" type="number" min={8000} step={1000} placeholder={t("memory.maxContextTokensPlaceholder")}
+                value={c.maxContextTokens ?? ""}
+                onChange={(e) => setS({ ...s, compaction: { ...c, maxContextTokens: e.target.value === "" ? null : Number(e.target.value) } })}
+                onBlur={() => save(s)}
+              />
+            </div>
           </div>
+          <p className="text-xs text-muted-foreground">{t("memory.maxContextTokensHint")}</p>
         </div>
       </CardContent>
     </Card>

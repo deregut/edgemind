@@ -38,7 +38,7 @@ interface MessagesResponse {
   /** The model's current to-do list (rebuilds the To-do panel after a reload). */
   todos?: unknown;
   /** The conversation's latest run when none is unfinished (how its last turn ended). */
-  latestRun?: { id: string; status: string; finishReason: string | null; capLimit: number | null; continuable: boolean; error?: string | null } | null;
+  latestRun?: { id: string; status: string; finishReason: string | null; capLimit: number | null; capStepTokens?: number | null; continuable: boolean; error?: string | null } | null;
 }
 
 /** Finish reasons of a run that stopped at a step / token / cost cap: it can be continued (繼續執行). */
@@ -50,6 +50,8 @@ interface CapStop {
   runId: string;
   reason: string;
   limit?: number | null;
+  /** Token cap: the last step's tokens when that step alone used at least the whole allowance. */
+  stepTokens?: number | null;
 }
 
 /** "Reached … limit" line for a cap stop (with the number when the server reported it). */
@@ -61,8 +63,11 @@ function capStopText(c: CapStop): string {
       return t("chat.capReachedMaxSteps", { limit: n });
     case "full_mode_step_cap":
       return t("chat.capReachedFullModeSteps", { limit: n });
-    case "full_mode_token_cap":
-      return t("chat.capReachedFullModeTokens", { limit: n.toLocaleString(getLocale()) });
+    case "full_mode_token_cap": {
+      const text = t("chat.capReachedFullModeTokens", { limit: n.toLocaleString(getLocale()) });
+      const step = typeof c.stepTokens === "number" && Number.isFinite(c.stepTokens) && c.stepTokens >= n ? c.stepTokens : null;
+      return step === null ? text : `${text} ${t("chat.capStepExceedsAllowance", { tokens: step.toLocaleString(getLocale()) })}`;
+    }
     case "full_mode_cost_cap":
       return t("chat.capReachedFullModeCost", { limit: n.toLocaleString(getLocale(), { maximumFractionDigits: 4 }) });
     default:
@@ -193,7 +198,7 @@ export function ChatPage() {
         const leafRun = r.messages.find((m) => m.id === r.conversation.activeLeafId)?.runId ?? null;
         if (lr && leafRun === lr.id) {
           if (lr.status === "completed" && lr.continuable && isCapReason(lr.finishReason)) {
-            setCapStop({ runId: lr.id, reason: lr.finishReason, limit: lr.capLimit });
+            setCapStop({ runId: lr.id, reason: lr.finishReason, limit: lr.capLimit, stepTokens: lr.capStepTokens });
           } else if (lr.status === "failed" && lr.error) {
             // a failed run's error stays visible after a reload instead of the turn just ending silently
             setLive({ ...emptyLive(null, "stream"), status: "failed", error: translateText(lr.error) });
@@ -271,11 +276,11 @@ export function ChatPage() {
 
   // ---------------- run lifecycle ----------------
 
-  const finishRun = useCallback(async (id: string | null, status: string, wasNew: boolean, end?: { runId: string | null; reason?: string; limit?: number | null }) => {
+  const finishRun = useCallback(async (id: string | null, status: string, wasNew: boolean, end?: { runId: string | null; reason?: string; limit?: number | null; stepTokens?: number | null }) => {
     setBusy(false);
     if (status !== "waiting_approval") setLive((l) => (l && l.error ? { ...l, runId: null } : null));
     // Stopped at a step / token / cost cap: say which limit and offer 繼續執行 (it used to just stop silently).
-    if (status === "completed" && end?.runId && isCapReason(end.reason)) setCapStop({ runId: end.runId, reason: end.reason, limit: end.limit });
+    if (status === "completed" && end?.runId && isCapReason(end.reason)) setCapStop({ runId: end.runId, reason: end.reason, limit: end.limit, stepTokens: end.stepTokens });
     await ws.refreshConversations().catch(() => {});
     if (wasNew && id && status === "completed") {
       api(`/conversations/${id}/auto-title`, { method: "POST" })
@@ -286,7 +291,7 @@ export function ChatPage() {
     }
   }, [ws]);
 
-  type StreamFlags = { cont: boolean; status: string; approvals: number; reason?: string; limit?: number };
+  type StreamFlags = { cont: boolean; status: string; approvals: number; reason?: string; limit?: number; stepTokens?: number };
   function handleEvent(e: AgentEvent, ctx: { pendingUser?: StoredMessageDTO; wasNew: boolean; flags: StreamFlags }) {
     switch (e.type) {
       case "run": {
@@ -362,6 +367,7 @@ export function ChatPage() {
         ctx.flags.status = e.status;
         ctx.flags.reason = e.reason;
         ctx.flags.limit = e.limit;
+        ctx.flags.stepTokens = e.stepTokens;
         setLive((l) => l && { ...l, status: e.status });
         break;
       case "error":
@@ -451,7 +457,7 @@ export function ChatPage() {
         await ws.refreshConversations().catch(() => {});
         return;
       }
-      await finishRun(currentConv, status, ctx.wasNew, { runId: lastRunId, reason: ctx.flags.reason, limit: ctx.flags.limit });
+      await finishRun(currentConv, status, ctx.wasNew, { runId: lastRunId, reason: ctx.flags.reason, limit: ctx.flags.limit, stepTokens: ctx.flags.stepTokens });
     } catch (e) {
       setBusy(false);
       if (ctx.pendingUser) setTree((t) => { const n = { ...t }; delete n[ctx.pendingUser!.id]; return n; });
@@ -482,7 +488,7 @@ export function ChatPage() {
         const r = await api<{
           status: string; mode?: string; stale?: boolean; resumable?: boolean;
           /** how a finished run ended (cap stops can be continued) */
-          finishReason?: string | null; capLimit?: number | null;
+          finishReason?: string | null; capLimit?: number | null; capStepTokens?: number | null;
           steps: { seq: number; kind: string; payload: any }[]; nextAfter: number;
           /** live text of the background step being generated (null between steps) */
           partial?: { text: string; reasoning: string } | null;
@@ -516,7 +522,7 @@ export function ChatPage() {
         if (["completed", "failed", "stopped"].includes(r.status)) {
           token.stop = true;
           pollRef.current = null;
-          await finishRun(conv ?? convIdRef.current, r.status, wasNew, { runId, reason: r.finishReason ?? undefined, limit: r.capLimit });
+          await finishRun(conv ?? convIdRef.current, r.status, wasNew, { runId, reason: r.finishReason ?? undefined, limit: r.capLimit, stepTokens: r.capStepTokens });
           return;
         }
         if (r.status === "waiting_approval") {
@@ -609,7 +615,7 @@ export function ChatPage() {
         if (ctx.flags.status) {
           token.stop = true;
           pollRef.current = null;
-          await finishRun(conv ?? convIdRef.current, ctx.flags.status, wasNew, { runId, reason: ctx.flags.reason, limit: ctx.flags.limit });
+          await finishRun(conv ?? convIdRef.current, ctx.flags.status, wasNew, { runId, reason: ctx.flags.reason, limit: ctx.flags.limit, stepTokens: ctx.flags.stepTokens });
           return;
         }
         await new Promise((r) => setTimeout(r, 250));

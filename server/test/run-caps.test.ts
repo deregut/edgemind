@@ -120,12 +120,22 @@ describe("繼續執行 after a cap", () => {
     h.script = [call("a", [900, 200])];
     let r = await h.chat({ content: "loop" });
     const runId = runIdOf(r.events);
-    expect(lastEvent(r.events)).toEqual({ type: "done", status: "completed", reason: "full_mode_token_cap", limit: 1000 });
+    // this one step alone used more than the whole allowance: the stop says so (the page suggests a smaller context)
+    expect(lastEvent(r.events)).toEqual({ type: "done", status: "completed", reason: "full_mode_token_cap", limit: 1000, stepTokens: 1100 });
+    expect((await c.get(`/runs/${runId}`)).body).toMatchObject({ finishReason: "full_mode_token_cap", capLimit: 1000, capStepTokens: 1100, continuable: true });
     // 1100 tokens used; after continuing only what comes next counts (600 < 1000), so the run goes on to finish
     h.script = [call("b", [500, 100]), textReply("finished")];
     r = await h.chat({ runId, action: "continue" });
     expect(lastEvent(r.events)).toEqual({ type: "done", status: "completed", reason: "stop" });
     expect((((await runRow(runId)).checkpoint as Checkpoint).capBase)).toMatchObject({ tokens: 1100 }); // usage when continued
+    expect(((await runRow(runId)).checkpoint as Checkpoint).capStepTokens).toBeUndefined(); // cleared by the continue
+
+    // several smaller steps adding up to the cap: a plain cap stop, no "last step alone" note
+    h.script = [call("c", [300, 100]), call("d", [300, 100]), call("e", [300, 100])];
+    r = await h.chat({ content: "loop again" });
+    expect(lastEvent(r.events)).toEqual({ type: "done", status: "completed", reason: "full_mode_token_cap", limit: 1000 });
+    const conv = (await c.get(`/conversations/${convOf(r.events)}/messages`)).body;
+    expect(conv.latestRun).toMatchObject({ finishReason: "full_mode_token_cap", capLimit: 1000, capStepTokens: null });
   });
 
   it("is refused with 409 once the conversation has a newer turn; concurrent continues run it once", async () => {

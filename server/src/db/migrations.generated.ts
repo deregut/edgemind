@@ -266,5 +266,12 @@ export const MIGRATIONS: { tag: string; hash: string; statements: string[] }[] =
   "statements": [
    "ALTER TABLE \"projects\" ADD COLUMN \"generation\" jsonb;"
   ]
+ },
+ {
+  "tag": "0018_compaction_elision",
+  "hash": "dcc85894e131b2dc778a4204a8790dee3a11c66c2e0bcd6d252bea2dedbbf19b",
+  "statements": [
+   "ALTER TABLE \"conversations\" ADD COLUMN \"elided_up_to\" uuid;"
+  ]
  }
 ];

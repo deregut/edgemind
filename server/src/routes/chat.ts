@@ -367,6 +367,7 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
     const next: Checkpoint = { ...cp, capBase: { steps: run.stepCount, tokens: u.tokens, costUsd: u.costUsd } };
     delete next.finishReason;
     delete next.capLimit;
+    delete next.capStepTokens;
     const ok = await transition(
       database, run.id, ["completed"],
       { status: "paused", finishedAt: null, error: null, checkpoint: next, ...(run.mode === "background" ? { rescueCount: 0, rescuedAt: null } : {}) },
@@ -533,7 +534,7 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
     return c.json({
       id: run.id, conversationId: run.conversationId, userMessageId: run.userMessageId, status: run.status, mode: run.mode,
       stepCount: run.stepCount, maxSteps: run.maxSteps, error: run.error, finishReason: cp?.finishReason ?? null,
-      capLimit: cp?.capLimit ?? null, continuable: await capContinuable(c, run),
+      capLimit: cp?.capLimit ?? null, capStepTokens: cp?.capStepTokens ?? null, continuable: await capContinuable(c, run),
       createdAt: run.createdAt.toISOString(), updatedAt: run.updatedAt.toISOString(), finishedAt: run.finishedAt?.toISOString() ?? null,
       ...runLiveness(run),
       approvals: await pendingApprovals(c.get("database"), run.id, registry, requestLocale(c)),
@@ -560,7 +561,7 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
       mode: run.mode,
       ...runLiveness(run),
       stepCount: run.stepCount,
-      ...(TERMINAL_RUN_STATUSES.includes(run.status as RunStatus) ? { finishReason: fcp?.finishReason ?? null, capLimit: fcp?.capLimit ?? null } : {}),
+      ...(TERMINAL_RUN_STATUSES.includes(run.status as RunStatus) ? { finishReason: fcp?.finishReason ?? null, capLimit: fcp?.capLimit ?? null, capStepTokens: fcp?.capStepTokens ?? null } : {}),
       steps: steps.map((s) => ({ seq: s.seq, kind: s.kind, payload: s.payload, createdAt: s.createdAt.toISOString() })),
       nextAfter,
       partial,
@@ -631,7 +632,7 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
         }
         if (TERMINAL_RUN_STATUSES.includes(run.status as RunStatus)) {
           const dcp = run.checkpoint as Checkpoint | null;
-          emit({ type: "done", status: run.status as RunStatus, reason: dcp?.finishReason ?? undefined, ...(dcp?.capLimit !== undefined && dcp?.capLimit !== null ? { limit: dcp.capLimit } : {}) });
+          emit({ type: "done", status: run.status as RunStatus, reason: dcp?.finishReason ?? undefined, ...(dcp?.capLimit !== undefined && dcp?.capLimit !== null ? { limit: dcp.capLimit } : {}), ...(dcp?.capStepTokens ? { stepTokens: dcp.capStepTokens } : {}) });
           return;
         }
         await sleep(STREAM_TAP_POLL_MS);
@@ -757,12 +758,12 @@ export function mountChat(app: Hono<HonoEnv>, deps: AppDeps): ChatApi {
       ? { id: open.id, status: open.status, mode: open.mode, ...runLiveness(open), approvals: await pendingApprovals(c.get("database"), open.id, registry, requestLocale(c)), lastSeq: await lastSeq(c, open.id) }
       : null;
     // No unfinished run: the latest turn may still have stopped at a cap, which the page offers to continue.
-    let latestRun: { id: string; status: string; finishReason: string | null; capLimit: number | null; continuable: boolean; error: string | null } | null = null;
+    let latestRun: { id: string; status: string; finishReason: string | null; capLimit: number | null; capStepTokens: number | null; continuable: boolean; error: string | null } | null = null;
     if (!open) {
       const [lr] = await db.select().from(runs).where(eq(runs.conversationId, id)).orderBy(desc(runs.createdAt)).limit(1);
       if (lr) {
         const lcp = lr.checkpoint as Checkpoint | null;
-        latestRun = { id: lr.id, status: lr.status, finishReason: lcp?.finishReason ?? null, capLimit: lcp?.capLimit ?? null, continuable: await capContinuable(c, lr), error: lr.error ?? null };
+        latestRun = { id: lr.id, status: lr.status, finishReason: lcp?.finishReason ?? null, capLimit: lcp?.capLimit ?? null, capStepTokens: lcp?.capStepTokens ?? null, continuable: await capContinuable(c, lr), error: lr.error ?? null };
       }
     }
     return c.json({

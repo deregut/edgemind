@@ -157,8 +157,13 @@ export interface MemorySettingsDTO {
     threshold: number;
     /** Context window assumed when the model has none configured. */
     defaultContextTokens: number;
-    /** Share of the window kept verbatim (most recent turns). */
+    /** Share of the window kept verbatim (most recent turns / steps). */
     keepRecentRatio: number;
+    /**
+     * Optional absolute cap on the working context, in tokens: compaction treats the window as at most this large, so a
+     * model with a very large window (e.g. 1M) does not resend most of it on every step. null = only the ratio.
+     */
+    maxContextTokens: number | null;
   };
 }
 
@@ -169,5 +174,5 @@ export const DEFAULT_MEMORY_SETTINGS: MemorySettingsDTO = {
   autoExtract: true,
   helperModelId: null,
   embeddingModelId: null,
-  compaction: { enabled: true, threshold: 0.7, defaultContextTokens: 128_000, keepRecentRatio: 0.25 },
+  compaction: { enabled: true, threshold: 0.7, defaultContextTokens: 128_000, keepRecentRatio: 0.25, maxContextTokens: 200_000 },
 };

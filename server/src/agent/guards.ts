@@ -30,6 +30,7 @@ import { getGuards, getPlanApproval, getTaskPlanning, isTaskPlanning } from "../
 import { normalizePath, type FileStore } from "../storage/files";
 import { readTodos, todoWrites, type TodoItem } from "../tools/misc";
 import { AGENT_RULES_LOCALE, pt } from "../i18n";
+import { elidedIndex, isElidablePart } from "../memory/elide";
 import { loadBranch } from "./context";
 import type { PendingTools } from "./store";
 import type { Tool, ToolRegistry } from "./tools";
@@ -177,15 +178,23 @@ export function placeholderLine(text: string, before = ""): string | null {
 const enc = new TextEncoder();
 const byteLen = (s: string) => enc.encode(s).length;
 
-/** Paths the model read or wrote (successfully) along the uncompacted part of the branch. */
+/**
+ * Paths the model read or wrote (successfully) along the uncompacted part of the branch. A read whose output was
+ * summarized or elided by compaction no longer counts: the model no longer sees that content, so it reads the file
+ * again (file_read is always allowed, so this never deadlocks).
+ */
 export async function seenPaths(database: Database, conversationId: string, leafId: string): Promise<Set<string>> {
-  const [conv] = await database.db.select({ upTo: conversations.summaryUpTo }).from(conversations).where(eq(conversations.id, conversationId)).limit(1);
+  const [conv] = await database.db.select({ upTo: conversations.summaryUpTo, elidedUpTo: conversations.elidedUpTo }).from(conversations).where(eq(conversations.id, conversationId)).limit(1);
   const branch = await loadBranch(database, conversationId, leafId);
   const cut = conv?.upTo ? branch.findIndex((m) => m.id === conv.upTo) + 1 : 0;
+  const elidedUntil = elidedIndex(branch, conv?.elidedUpTo);
   const calls = new Map<string, string>();
   const out = new Set<string>();
-  for (const m of cut > 0 ? branch.slice(cut) : branch) {
+  for (let i = cut > 0 ? cut : 0; i < branch.length; i++) {
+    const m = branch[i];
+    const elided = i < elidedUntil;
     for (const p of m.parts) {
+      if (elided && isElidablePart(p)) continue; // its content (a read's output / a write's content) is a stub now
       if (p.type === "tool_call" && ["file_read", "file_write", "file_edit"].includes(p.name)) {
         const path = (p.args as any)?.path;
         if (typeof path === "string") calls.set(p.id, path);
